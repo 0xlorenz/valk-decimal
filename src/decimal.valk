@@ -254,7 +254,7 @@ use valk.math
     ///
     /// Throws `range` for a negative value.
     + fn sqrt(scale: i32, mode: Rounding (Rounding.half_even)) Decimal !Error {
-        if this.negative : throw .range { message: "The square root of a negative number" }
+        if this.negative : throw .range("The square root of a negative number")
         // One digit more than asked, with a sticky last digit when the root is not exact, then
         // rounded once: the way Python's decimal avoids rounding twice
         let k = (scale.to(i64) + 1) * 2 - this.scale

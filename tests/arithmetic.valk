@@ -135,6 +135,8 @@ test "Powers and roots" {
     assert((d("0.25").sqrt(0, .half_up) !? d("9")).to_string() == "1")
     assert((d("144").sqrt(2) !? d("9")).to_string() == "12.00")
     d("-1").sqrt(2) ! {
-        assert(error_is(E.code, range))
+        assert(E is .range)
+        assert(E.message.length > 0)
+        assert(E.to_string() == E.message)
     }
 }

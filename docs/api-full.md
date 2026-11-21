@@ -24,21 +24,6 @@ Significant digits of a quotient from `/`.
 
 The largest exponent `parse` accepts, either way: `1e1000000` reads, `1e1000001` does not.
 
-## Errors for 'main'
-
-```js
-// Thrown when a value cannot become a `Decimal`, or a `Decimal` cannot become another type.
-+ error Error (syntax, range) payload { message: String }
-```
-
-### Error
-
-Thrown when a value cannot become a `Decimal`, or a `Decimal` cannot become another type.
-
-- `syntax`: the text is not a decimal number.
-- `range`: the number does not fit: an exponent beyond a million, a float that is NaN or
-  infinite, or a value outside the integer range in `to_int`.
-
 ## Enums for 'main'
 
 ```js
@@ -341,3 +326,23 @@ Returns the value without the zeros at the end of its decimals: `1.500` gives `1
 Returns the value with at most `scale` decimals, the rest cut off (rounded toward zero).
 
 Unlike `round`, a value with fewer decimals is returned as it is.
+
+```js
+// Thrown when a value cannot become a `Decimal`, or a `Decimal` cannot become another type.
++ union Error {
+    syntax(String)
+    range(String)
+
+    + get message: String
+    + fn to_string() String
+}
+```
+
+### Error
+
+Thrown when a value cannot become a `Decimal`, or a `Decimal` cannot become another type.
+
+- `syntax(message)`: the text is not a decimal number.
+- `range(message)`: the number does not fit: an exponent beyond a million, a float that is NaN
+  or infinite, a value outside the integer range in `to_int`, or the square root of a negative
+  number.

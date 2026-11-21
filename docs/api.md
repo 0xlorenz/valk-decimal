@@ -16,13 +16,6 @@ Namespaces: [main](#main)
 + value MAX_EXPONENT (1_000_000)
 ```
 
-## Errors for 'main'
-
-```js
-// Thrown when a value cannot become a `Decimal`, or a `Decimal` cannot become another type.
-+ error Error (syntax, range) payload { message: String }
-```
-
 ## Enums for 'main'
 
 ```js
@@ -113,5 +106,16 @@ Namespaces: [main](#main)
     + fn trim() Decimal
     // Returns the value with at most `scale` decimals, the rest cut off (rounded toward zero).
     + fn truncate(scale: i32 (0)) Decimal
+}
+```
+
+```js
+// Thrown when a value cannot become a `Decimal`, or a `Decimal` cannot become another type.
++ union Error {
+    syntax(String)
+    range(String)
+
+    + get message: String
+    + fn to_string() String
 }
 ```

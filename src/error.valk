@@ -1,8 +1,21 @@
 /// Thrown when a value cannot become a `Decimal`, or a `Decimal` cannot become another type.
 ///
-/// - `syntax`: the text is not a decimal number.
-/// - `range`: the number does not fit: an exponent beyond a million, a float that is NaN or
-///   infinite, or a value outside the integer range in `to_int`.
-+ error Error (syntax, range) payload {
-    message: String
+/// - `syntax(message)`: the text is not a decimal number.
+/// - `range(message)`: the number does not fit: an exponent beyond a million, a float that is NaN
+///   or infinite, a value outside the integer range in `to_int`, or the square root of a negative
+///   number.
++ union Error {
+    syntax(String)
+    range(String)
+
+    + get message: String {
+        return match this : String {
+            .syntax(msg) => msg
+            .range(msg) => msg
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
 }

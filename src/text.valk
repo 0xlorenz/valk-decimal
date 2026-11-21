@@ -19,7 +19,7 @@ use valk.io
 ///
 /// Throws `range` for NaN and the infinities.
 + fn from_float(value: f64) Decimal !Error {
-    if value != value || value - value != 0.0 : throw .range { message: "Not a finite number" }
+    if value != value || value - value != 0.0 : throw .range("Not a finite number")
     let buf: [u8 x 64] = { 0... }
     let length = value.to_shortest_string_in(buf)
     return parse_bytes(&buf[0 .. length]) !>
@@ -63,7 +63,7 @@ fn parse_bytes(text: local &[u8]) Decimal !Error {
         i++
     }
     let end = i
-    if digits == 0 : throw .syntax { message: "Not a decimal number" }
+    if digits == 0 : throw .syntax("Not a decimal number")
     let exp: i64 = 0
     if i < length && (text[i] == 'e' || text[i] == 'E') {
         i++
@@ -78,11 +78,11 @@ fn parse_bytes(text: local &[u8]) Decimal !Error {
             exp_digits++
             i++
         }
-        if exp_digits == 0 : throw .syntax { message: "Not a decimal number" }
-        if exp > MAX_EXPONENT : throw .range { message: "The exponent is too large" }
+        if exp_digits == 0 : throw .syntax("Not a decimal number")
+        if exp > MAX_EXPONENT : throw .range("The exponent is too large")
         if exp_neg : exp = 0 - exp
     }
-    if i < length : throw .syntax { message: "Not a decimal number" }
+    if i < length : throw .syntax("Not a decimal number")
     let scale = (frac.to(i64) - exp).to(i32)
     if significant <= 19 {
         return make_small(c, scale, neg)
@@ -167,10 +167,10 @@ extend Decimal {
     + fn to_int() int !Error {
         let whole = this[0]
         if this.scale > 0 : whole = drop_digits(this[0], this.scale.to(uint), Rounding.down)
-        if isset(whole.big) : throw .range { message: "The value does not fit an int" }
+        if isset(whole.big) : throw .range("The value does not fit an int")
         let ok, c = scale_up(whole.small, 0 - whole.scale.to(i64))
         let limit: u64 = whole.negative ? 9_223_372_036_854_775_808 : 9_223_372_036_854_775_807
-        if !ok || c > limit : throw .range { message: "The value does not fit an int" }
+        if !ok || c > limit : throw .range("The value does not fit an int")
         if whole.negative : return (0 - c).to(int)
         return c.to(int)
     }

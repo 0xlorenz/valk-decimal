@@ -18,7 +18,7 @@ fn int_of(text: String) int {
 // The result of one sample line, as text to compare with the last column
 fn run_sample(f: Array[String]) String {
     let op = f[0]
-    if op == "parse" : return (decimal.parse(f[1]) ! return "error " + E.code).to_string()
+    if op == "parse" : return (decimal.parse(f[1]) ! return "error " + E).to_string()
     if op == "parse_error" {
         decimal.parse(f[1]) ! return ""
         return "parsed"
