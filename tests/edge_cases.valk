@@ -1,0 +1,124 @@
+use decimal
+
+fn ed(text: String) decimal.Decimal {
+    return decimal.parse(text) ! panic("Does not parse: " + text)
+}
+
+test "pow(int.$min) and extreme exponents" {
+    assert(ed("1").pow(int.$min) == 1)
+    assert(ed("-1").pow(int.$min) == 1)
+    assert(ed("-1").pow(int.$min + 1) == -1)
+    assert(ed("1.00").pow(int.$min) == 1)
+    assert(ed("-1.00").pow(int.$min) == 1)
+    assert(ed("-1.00").pow(int.$min + 1) == -1)
+    assert(ed("1").pow(int.$max) == 1)
+    assert(ed("-1").pow(int.$max) == -1)
+    assert(ed("0").pow(int.$max) == 0)
+
+    // try_pow returns .range instead of stack-overflowing or OOMing
+    let failed = false
+    ed("2").try_pow(int.$min) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    ed("0.5").try_pow(int.$min) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    ed("0").try_pow(int.$min) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    ed("0.00").try_pow(int.$max) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}
+
+test "sqrt i32.$max and i32.$min boundary scales" {
+    let z_max = ed("0").sqrt(i32.$max) ! {
+        assert(false)
+        return
+    }
+    assert(z_max.is_zero() && z_max.scale == i32.$max)
+
+    let z_min = ed("0").sqrt(i32.$min) ! {
+        assert(false)
+        return
+    }
+    assert(z_min.is_zero() && z_min.scale == i32.$min)
+
+    // Non-zero sqrt at i32.$min drops all digits cleanly in O(1)
+    let r_min_down = ed("2").sqrt(i32.$min, .down) ! {
+        assert(false)
+        return
+    }
+    assert(r_min_down.is_zero() && r_min_down.scale == i32.$min)
+
+    let r_min_up = ed("2").sqrt(i32.$min, .up) ! {
+        assert(false)
+        return
+    }
+    assert(r_min_up.scale == i32.$min && r_min_up.is_positive())
+}
+
+test "Extreme scales stay fast and zero/bounded allocation" {
+    let big25 = ed("10000000000000000000000000") // 10^25 (big)
+    let tiny = ed("1e-1000000")
+    let huge = ed("1e1000000")
+
+    // compare_abs on wildly different scales
+    assert(big25 > 0)
+    assert(big25 > tiny)
+    assert(tiny < big25)
+    assert(big25 < huge)
+    assert(huge > big25)
+    assert(ed("1234567890123456789012345") == ed("1234567890123456789012345.000000000000000000"))
+    assert(ed("1234567890123456789012345.000000000000000001") > ed("1234567890123456789012345"))
+    assert(ed("1234567890123456789012345") < ed("1234567890123456789012345.000000000000000001"))
+
+    // drop_coefficient on extreme negative rounding scale
+    assert(big25.round(-1_000_000) == 0)
+    assert(big25.round(-1_000_000, .up).scale == -1_000_000)
+    assert(big25.round(-1_000_000, .up).is_positive())
+
+    // Exact half tie at limb boundary (whole == a.length && part == 0)
+    // 500_000_000 * 10^18 = 5e26 (3 limbs: [0, 0, 500_000_000], k = 27 -> whole = 3 == a.length)
+    let half_tie = ed("500000000000000000000000000")
+    assert(half_tie.round(-27, .half_even) == 0)
+    assert(half_tie.round(-27, .half_up) == ed("1e27"))
+    let above_tie = ed("500000000000000000000000001")
+    assert(above_tie.round(-27, .half_even) == ed("1e27"))
+    let below_tie = ed("499999999999999999999999999")
+    assert(below_tie.round(-27, .half_up) == 0)
+
+    // div_round with zero dividend and huge divisor / tiny quotient
+    assert(ed("0").div_round(huge, 2).to_string() == "0.00")
+    assert(ed("1").div_round(huge, 2).to_string() == "0.00")
+    assert(ed("1").div_round(huge, 2, .ceiling).to_string() == "0.01")
+    assert(ed("-1").div_round(huge, 2, .floor).to_string() == "-0.01")
+    assert(ed("-1").div_round(huge, 2, .ceiling).to_string() == "0.00")
+
+    // trim and hash with many trailing zero limbs
+    let many_zeros = ed("1234567890123456789012345.00000000000000000000000000000000000000000000000000")
+    let trimmed = many_zeros.trim()
+    assert(trimmed.scale == 0 && trimmed == ed("1234567890123456789012345"))
+    assert(many_zeros.hash() == trimmed.hash())
+
+    // scale == i32.$min formatting for zero (no signed negation overflow)
+    let z_min = decimal.from_int(0, i32.$min)
+    assert(z_min.formatted_length() == 1)
+    assert(z_min.to_string() == "0")
+    assert(z_min.to_scientific() == "0e+2147483648")
+    assert(z_min.scientific_length() == 13)
+}

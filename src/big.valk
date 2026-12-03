@@ -309,3 +309,49 @@ fn big_increment(a: Array[u32]) {
     }
     a.append(1)
 }
+
+// Strips up to `max_strip` trailing decimal zeros from `a`, returning (result, stripped).
+// Never mutates `a`; returns `a` unchanged when nothing is stripped.
+fn big_strip_trailing_zeros(a: Array[u32], max_strip: uint) (Array[u32], uint) {
+    if a.length == 0 || max_strip == 0 : return (a, 0)
+    let max_zero_limbs = max_strip / 9
+    let zero_limbs: uint = 0
+    while zero_limbs < a.length && zero_limbs < max_zero_limbs && a[zero_limbs] == 0 {
+        zero_limbs++
+    }
+    if zero_limbs == a.length : return (Array[u32].new(), zero_limbs * 9)
+    let remaining = max_strip - zero_limbs * 9
+    let low = a[zero_limbs]
+    let extra: uint = 0
+    while extra < remaining && extra < 9 && low % 10 == 0 {
+        low = low / 10
+        extra++
+    }
+    let stripped = zero_limbs * 9 + extra
+    if stripped == 0 : return (a, 0)
+    let result = Array[u32].new(a.length - zero_limbs)
+    let i = zero_limbs
+    while i < a.length {
+        result.append(a[i])
+        i++
+    }
+    if extra > 0 : big_div_small_in_place(result, pow10(extra).to(u32))
+    return (result, stripped)
+}
+
+// Returns true if any of the lowest `k` decimal digits of `a` is non-zero.
+fn big_has_nonzero_low_digits(a: Array[u32], k: uint) bool {
+    if a.length == 0 || k == 0 : return false
+    let whole = k / 9
+    let part = k % 9
+    let limit = whole < a.length ? whole : a.length
+    let i: uint = 0
+    while i < limit {
+        if a[i] != 0 : return true
+        i++
+    }
+    if whole < a.length && part > 0 {
+        return a[whole] % pow10(part).to(u32) != 0
+    }
+    return false
+}

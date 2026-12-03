@@ -1,4 +1,16 @@
 use decimal
+use valk.io
+
+class SliceWriter is io.Writer {
+    buf: ByteBuffer
+    writes: uint
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.writes++
+        this.buf.write(data)
+        return data.length
+    }
+}
 
 test "Parsing" {
     let value = decimal.parse("12.50") ! {
@@ -15,19 +27,100 @@ test "Parsing" {
     assert((decimal.parse("-00012.3400") !? decimal.Decimal {}).to_string() == "-12.3400")
     assert((decimal.parse("1234567890123456789012345678901234567890") !? decimal.Decimal {}).to_string() == "1234567890123456789012345678901234567890")
 
-    each Array[String]{ "", "-", "abc", "1.2.3", "1e", " 1", "1,5", "NaN" } as bad {
+    each Array[String]{ "", "-", "abc", "1.2.3", "1e", "1e+", "1e-", " 1", "1,5", "NaN" } as bad {
         decimal.parse(bad) ! {
             assert(E is .syntax)
             continue
         }
         assert(false)
     }
+    let failed = false
     decimal.parse("1e9999999") ! {
         assert(E is .range)
+        failed = true
     }
+    assert(failed)
+
+    failed = false
+    decimal.parse("1e-1000001") ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
 }
 
-test "Text out" {
+test "Zero-copy byte parsing and ParseOptions" {
+    let raw = "12.50,next"
+    let v, n = decimal.parse_prefix(raw) ! {
+        assert(false)
+        return
+    }
+    assert(v.to_string() == "12.50" && n == 5)
+
+    // parse_prefix does not consume trailing 'e'/'E' without exponent digits
+    (v, n) = decimal.parse_prefix("2em") ! {
+        assert(false)
+        return
+    }
+    assert(v.to_string() == "2" && n == 1)
+
+    (v, n) = decimal.parse_prefix("-1.5e-3 rest") ! {
+        assert(false)
+        return
+    }
+    assert(v.to_string() == "-0.0015" && n == 7)
+
+    // parse_bytes directly on a sub-slice
+    let line = "price=19.99;qty=3"
+    let sub = decimal.parse_bytes(line.view(6, 5)) ! {
+        assert(false)
+        return
+    }
+    assert(sub.to_string() == "19.99")
+
+    // ParseOptions bounds
+    let opts = decimal.ParseOptions { max_exponent: 10, max_digits: 6 }
+    assert((decimal.parse_with_options("123.456e10", opts) !? decimal.Decimal {}).to_string() == "1234560000000")
+
+    let failed = false
+    decimal.parse_with_options("1234567", opts) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    decimal.parse_with_options("1e11", opts) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    decimal.parse_with_options("1e-11", opts) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // i32 scale overflow check in parse_bytes_with_options
+    let huge_opts = decimal.ParseOptions { max_exponent: 3_000_000_000 }
+    failed = false
+    decimal.parse_bytes_with_options("1e-2147483648", huge_opts) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    decimal.parse_bytes_with_options("1e2147483649", huge_opts) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}
+
+test "Text out and buffer-reusing formatting" {
     let value = decimal.parse("1234.5678") !? decimal.Decimal {}
     assert(value.to_fixed(2) == "1234.57")
     assert(value.to_fixed(0) == "1235")
@@ -38,8 +131,108 @@ test "Text out" {
     assert(small.to_string() == "0.0001")
     assert((decimal.parse("1E+3") !? decimal.Decimal {}).to_string() == "1000")
     let buf = ByteBuffer.new()
-    value.to_string_into(buf) _
-    assert(buf == "1234.5678")
+    let written = value.to_string_into(buf) !? 0
+    assert(written == 9 && buf == "1234.5678")
+
+    // formatted_length and to_string_in across small, negative, zero, negative-scale, and big
+    let samples = Array[String]{
+        "0", "0.00", "5", "-5", "1234.5678", "-0.0001", "1E+3", "-1E+5",
+        "123456789012345678901234567890",
+        "-123456789012345678901234567890.123456789",
+        "1.123456789",
+        "123456789012345678901.123456789",
+        "0.0000000000000000000012345678901234567890",
+        "1234567890123456789012345E+5"
+    }
+    let out: [u8 x 128] = { 0... }
+    each samples as s {
+        let dec = decimal.parse(s) ! {
+            assert(false)
+            return
+        }
+        let expected = dec.to_string()
+        assert(dec.formatted_length() == expected.length)
+        let n = dec.to_string_in(out) ! {
+            assert(false)
+            return
+        }
+        assert(n == expected.length)
+        assert((&out[0 .. n]).equals(expected))
+    }
+
+    // Buffer too small throws .range
+    let tiny: [u8 x 4] = { 0... }
+    let failed = false
+    value.to_string_in(tiny) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // to_fixed_in and to_fixed_into
+    let fn_len = value.to_fixed_in(out, 2) !? 0
+    assert(fn_len == 7 && (&out[0 .. fn_len]).equals("1234.57"))
+    failed = false
+    value.to_fixed_in(out, 3_000_000_000) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // Non-ByteBuffer io.Writer path (both <= 64 bytes stack buffer and > 64 bytes)
+    let sw = SliceWriter { buf: ByteBuffer.new(), writes: 0 }
+    let n1 = value.to_string_into(sw) !? 0
+    assert(n1 == 9 && sw.writes == 1 && sw.buf == "1234.5678")
+
+    let sw_fixed = SliceWriter { buf: ByteBuffer.new(), writes: 0 }
+    let n2 = value.to_fixed_into(sw_fixed, 2, .down) !? 0
+    assert(n2 == 7 && sw_fixed.writes == 1 && sw_fixed.buf == "1234.56")
+
+    let long_dec = decimal.parse("1234567890123456789012345678901234567890123456789012345678901234567890") !? decimal.Decimal {}
+    let sw_long = SliceWriter { buf: ByteBuffer.new(), writes: 0 }
+    let n3 = long_dec.to_string_into(sw_long) !? 0
+    assert(n3 == 70 && sw_long.writes == 1 && sw_long.buf == long_dec.to_string())
+}
+
+test "Scientific notation formatting" {
+    assert((decimal.parse("0") !? decimal.Decimal {}).to_scientific() == "0e+0")
+    assert((decimal.parse("0.00") !? decimal.Decimal {}).to_scientific() == "0e-2")
+    assert((decimal.parse("5") !? decimal.Decimal {}).to_scientific() == "5e+0")
+    assert((decimal.parse("1234.50") !? decimal.Decimal {}).to_scientific() == "1.23450e+3")
+    assert((decimal.parse("-0.0015") !? decimal.Decimal {}).to_scientific() == "-1.5e-3")
+    assert((decimal.parse("1E+1000000") !? decimal.Decimal {}).to_scientific() == "1e+1000000")
+    assert((decimal.parse("1e-1000000") !? decimal.Decimal {}).to_scientific() == "1e-1000000")
+    let big = decimal.parse("-1234567890123456789012345.67") !? decimal.Decimal {}
+    assert(big.to_scientific() == "-1.23456789012345678901234567e+24")
+
+    // Exact round-trip of value AND scale through parse
+    let cases = Array[String]{ "0", "0.00", "5", "100", "1E+3", "1234.50", "-0.0015", "1e1000000", "1e-1000000", "-1234567890123456789012345.67" }
+    let out: [u8 x 128] = { 0... }
+    each cases as s {
+        let orig = decimal.parse(s) ! {
+            assert(false)
+            return
+        }
+        let sci = orig.to_scientific()
+        assert(orig.scientific_length() == sci.length)
+        let n = orig.to_scientific_in(out) ! {
+            assert(false)
+            return
+        }
+        assert(n == sci.length && (&out[0 .. n]).equals(sci))
+        let parsed = decimal.parse(sci) ! {
+            assert(false)
+            return
+        }
+        assert(parsed == orig && parsed.scale == orig.scale)
+    }
+
+    // to_scientific_into with ByteBuffer and custom io.Writer
+    let bb = ByteBuffer.new()
+    let big_exp = decimal.parse("1e1000000") !? decimal.Decimal {}
+    assert((big_exp.to_scientific_into(bb) !? 0) == 10 && bb == "1e+1000000")
+    let sw = SliceWriter { buf: ByteBuffer.new(), writes: 0 }
+    assert((big_exp.to_scientific_into(sw) !? 0) == 10 && sw.writes == 1 && sw.buf == "1e+1000000")
 }
 
 test "Integers" {
@@ -51,9 +244,33 @@ test "Integers" {
     assert(((decimal.parse("1E+3") !? decimal.Decimal {}).to_int() !? 0) == 1000)
     assert(((decimal.parse("9223372036854775807.99") !? decimal.Decimal {}).to_int() !? 0) == int.$max)
     assert(((decimal.parse("-9223372036854775808") !? decimal.Decimal {}).to_int() !? 0) == int.$min)
+    let failed = false
     (decimal.parse("9223372036854775808") !? decimal.Decimal {}).to_int() ! {
         assert(E is .range)
+        failed = true
     }
+    assert(failed)
+
+    // to_uint
+    assert(((decimal.parse("0") !? decimal.Decimal {}).to_uint() !? 9) == 0)
+    assert(((decimal.parse("-0.00") !? decimal.Decimal {}).to_uint() !? 9) == 0)
+    assert(((decimal.parse("12.99") !? decimal.Decimal {}).to_uint() !? 0) == 12)
+    assert(((decimal.parse("1E+3") !? decimal.Decimal {}).to_uint() !? 0) == 1000)
+    assert(((decimal.parse("18446744073709551615.99") !? decimal.Decimal {}).to_uint() !? 0) == u64.$max)
+
+    failed = false
+    (decimal.parse("-0.5") !? decimal.Decimal {}).to_uint() ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    (decimal.parse("18446744073709551616") !? decimal.Decimal {}).to_uint() ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
 }
 
 test "Floats" {
@@ -61,11 +278,57 @@ test "Floats" {
     assert((decimal.from_float(-2.5) !? decimal.Decimal {}).to_string() == "-2.5")
     assert((decimal.from_float(1e22) !? decimal.Decimal {}).to_string() == "10000000000000000000000")
     assert((decimal.from_float(1.5e-7) !? decimal.Decimal {}).to_string() == "0.00000015")
+    assert((decimal.from_float(-0.0) !? decimal.from_int(1)).to_string() == "0")
+    assert(!(decimal.from_float(-0.0) !? decimal.Decimal {}).is_negative())
+
     let nan = 0.0 / 0.0
-    decimal.from_float(nan) ! {
-        assert(E is .range)
+    let pos_inf = 1e308 * 10.0
+    let neg_inf = -1e308 * 10.0
+    each Array[f64]{ nan, pos_inf, neg_inf } as special {
+        let failed = false
+        decimal.from_float(special) ! {
+            assert(E is .range)
+            failed = true
+        }
+        assert(failed)
     }
+
     assert((decimal.parse("0.1") !? decimal.Decimal {}).to_float() == 0.1)
     assert((decimal.parse("-1234.5678") !? decimal.Decimal {}).to_float() == -1234.5678)
     assert((decimal.parse("1e-400") !? decimal.Decimal {}).to_float() == 0.0)
+    assert((decimal.parse("-1e-400") !? decimal.Decimal {}).to_float() == 0.0)
+
+    // Overflow -> +/-Infinity (not 0.0!)
+    let inf_p = (decimal.parse("1e400") !? decimal.Decimal {}).to_float()
+    assert(inf_p.is_infinite() && inf_p > 0.0)
+    let inf_n = (decimal.parse("-1e400") !? decimal.Decimal {}).to_float()
+    assert(inf_n.is_infinite() && inf_n < 0.0)
+    let near_overflow = (decimal.parse("1.7976931348623159e308") !? decimal.Decimal {}).to_float()
+    assert(near_overflow.is_infinite() && near_overflow > 0.0)
+    let max_finite = (decimal.parse("1.7976931348623157e308") !? decimal.Decimal {}).to_float()
+    assert(max_finite.is_finite() && max_finite == 1.7976931348623157e308)
+
+    // Long coefficients (> 768 bytes) and large scales canceling out
+    let zeros800 = ByteBuffer.new(805)
+    zeros800.write("1.")
+    each 0 .. 800 : zeros800.write_byte('0')
+    assert((decimal.parse(zeros800.into_string()) !? decimal.Decimal {}).to_float() == 1.0)
+
+    let pow800 = (decimal.parse("1.1") !? decimal.Decimal {}).pow(800)
+    let pow800_f = pow800.to_float()
+    assert(pow800_f == 1.3006131077774793e33)
+
+    let canceled = (decimal.parse("10") !? decimal.Decimal {}).pow(500) * (decimal.parse("1e-500") !? decimal.Decimal {})
+    assert(canceled.to_float() == 1.0)
+
+    // Exact IEEE 754 binary64 midpoints: 1 + 2^-53 and subnormal 2^-1075 (752 significant digits)
+    let mid = decimal.parse("1.00000000000000011102230246251565404236316680908203125") !? decimal.Decimal {}
+    assert(mid.to_float() == 1.0)
+    let above_mid = mid + (decimal.parse("1e-1000") !? decimal.Decimal {})
+    assert(above_mid.to_float() > 1.0)
+
+    let sub_mid = decimal.from_int(5).pow(1075).shift(-1075)
+    assert(sub_mid.to_float() == 0.0)
+    let above_sub_mid = sub_mid + (decimal.parse("1e-2000") !? decimal.Decimal {})
+    assert(above_sub_mid.to_float() == 5e-324)
 }

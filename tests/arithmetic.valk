@@ -134,9 +134,207 @@ test "Powers and roots" {
     assert((d("0.25").sqrt(0) !? d("9")).to_string() == "0")
     assert((d("0.25").sqrt(0, .half_up) !? d("9")).to_string() == "1")
     assert((d("144").sqrt(2) !? d("9")).to_string() == "12.00")
+    let sqrt_failed = false
     d("-1").sqrt(2) ! {
         assert(E is .range)
         assert(E.message.length > 0)
         assert(E.to_string() == E.message)
+        sqrt_failed = true
     }
+    assert(sqrt_failed)
+}
+
+test "div_rem and rem" {
+    let q, r = d("10").div_rem(d("3"))
+    assert(q.to_string() == "3" && r.to_string() == "1")
+
+    (q, r) = d("-10").div_rem(d("3"))
+    assert(q.to_string() == "-3" && r.to_string() == "-1")
+
+    (q, r) = d("10").div_rem(d("-3"))
+    assert(q.to_string() == "-3" && r.to_string() == "1")
+
+    (q, r) = d("-10").div_rem(d("-3"))
+    assert(q.to_string() == "3" && r.to_string() == "-1")
+
+    (q, r) = d("10.50").div_rem(d("3"))
+    assert(q.to_string() == "3" && r.to_string() == "1.50")
+
+    (q, r) = d("10.50").div_rem(d("0.25"))
+    assert(q.to_string() == "42" && r.to_string() == "0.00")
+
+    (q, r) = d("100.00").div_rem(d("3"))
+    assert(q.to_string() == "33" && r.to_string() == "1.00")
+
+    (q, r) = d("1").div_rem(d("3.00"))
+    assert(q.to_string() == "0" && r.to_string() == "1.00")
+
+    (q, r) = d("0.00").div_rem(d("3.0"))
+    assert(q.to_string() == "0" && r.to_string() == "0.00")
+
+    // Tick-size divisibility check
+    assert(d("100.25").rem(d("0.05")).is_zero())
+    assert(!d("100.23").rem(d("0.05")).is_zero())
+    assert(d("100.23").rem(d("0.05")).to_string() == "0.03")
+
+    // Big operands: a == q * b + r
+    let big_a = d("123456789012345678901234567890.75")
+    let big_b = d("98765432109876543210.25")
+    (q, r) = big_a.div_rem(big_b)
+    assert(q * big_b + r == big_a)
+    assert(r.abs() < big_b.abs())
+    assert(q.is_integer())
+
+    // Negative scales
+    (q, r) = d("1E+3").div_rem(d("3E+2"))
+    assert(q.to_string() == "3" && r.to_string() == "100")
+    assert(q * d("3E+2") + r == d("1E+3"))
+}
+
+test "Custom precision division" {
+    assert(d("1").div_precision(d("3"), 5).to_string() == "0.33333")
+    assert(d("2").div_precision(d("3"), 5).to_string() == "0.66667")
+    assert(d("2").div_precision(d("3"), 5, .down).to_string() == "0.66666")
+    assert(d("-1").div_precision(d("3"), 5, .floor).to_string() == "-0.33334")
+    assert(d("-1").div_precision(d("3"), 5, .ceiling).to_string() == "-0.33333")
+    assert(d("1").div_precision(d("3"), 40).to_string() == "0.3333333333333333333333333333333333333333")
+    assert(d("1").div_precision(d("4"), 50).to_string() == "0.25")
+    // Small precision where shift < 0
+    assert(d("1000").div_precision(d("3"), 1, .half_even).to_string() == "300")
+    assert(d("1000").div_precision(d("3"), 1, .up).to_string() == "400")
+    // Carry from 999..9 to 100..0
+    assert(d("999").div_precision(d("1"), 1, .half_even).to_string() == "1000")
+    assert(d("999").div_precision(d("1"), 2, .half_up).to_string() == "1000")
+    // Half ties across rounding modes
+    assert(d("5").div_precision(d("2"), 1, .half_even).to_string() == "2")
+    assert(d("7").div_precision(d("2"), 1, .half_even).to_string() == "4")
+    assert(d("5").div_precision(d("2"), 1, .half_up).to_string() == "3")
+    assert(d("5").div_precision(d("2"), 1, .half_down).to_string() == "2")
+}
+
+test "Checked arithmetic" {
+    assert((d("10").try_div(d("4")) !? d("0")).to_string() == "2.5")
+    assert((d("10").try_div_round(d("3"), 2) !? d("0")).to_string() == "3.33")
+    assert((d("10").try_div_precision(d("3"), 4) !? d("0")).to_string() == "3.333")
+    assert((d("2").try_pow(10) !? d("0")).to_string() == "1024")
+    assert((d("10").try_rem(d("3")) !? d("0")).to_string() == "1")
+    let q, r = d("10").try_div_rem(d("3")) ! {
+        assert(false)
+        return
+    }
+    assert(q == 3 && r == 1)
+
+    let failed = false
+    d("1").try_div(d("0")) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    d("1").try_div_round(d("0"), 2) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    d("1").try_div_precision(d("3"), 0) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    d("1").try_div_rem(d("0")) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    d("1").try_rem(d("0")) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    d("0").try_pow(-1) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // Scale overflow in try_mul and try_shift
+    let huge_scale = decimal.from_int(1, 2_000_000_000)
+    failed = false
+    huge_scale.try_mul(huge_scale) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    huge_scale.try_shift(-2_000_000_000) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}
+
+test "Helpers and int comparisons" {
+    assert(d("5").is_positive())
+    assert(!d("0").is_positive())
+    assert(!d("-5").is_positive())
+
+    assert(d("0").is_integer())
+    assert(d("0.00").is_integer())
+    assert(d("42").is_integer())
+    assert(d("42.000").is_integer())
+    assert(d("-42.00").is_integer())
+    assert(d("1E+3").is_integer())
+    assert(!d("42.001").is_integer())
+    assert(!d("0.5").is_integer())
+    assert(!d("-0.00000000000000000001").is_integer())
+    assert(d("10000000000000000000.0000000000000000000").is_integer())
+    assert(d("123456789012345678901234567890.000000000000").is_integer())
+    assert(!d("123456789012345678901234567890.000000000001").is_integer())
+
+    assert(d("0").precision() == 1)
+    assert(d("0.00").precision() == 1)
+    assert(d("12.50").precision() == 4)
+    assert(d("0.0015").precision() == 2)
+    assert(d("1234567890123456789012345").precision() == 25)
+
+    assert(d("2.9").floor().to_string() == "2")
+    assert(d("-2.1").floor().to_string() == "-3")
+    assert(d("2.00").floor().to_string() == "2")
+    assert(d("2.1").ceil().to_string() == "3")
+    assert(d("-2.9").ceil().to_string() == "-2")
+    assert(d("-2.00").ceil().to_string() == "-2")
+
+    assert(d("1.5").min(d("2.5")) == d("1.5"))
+    assert(d("1.5").max(d("2.5")) == d("2.5"))
+    assert(d("-5").clamp(d("0"), d("10")) == 0)
+    assert(d("15").clamp(d("0"), d("10")) == 10)
+    assert(d("5.5").clamp(d("0"), d("10")) == d("5.5"))
+
+    assert(d("1.23").shift(2).to_string() == "123")
+    assert(d("1.23").shift(-2).to_string() == "0.0123")
+    assert(d("100").shift(3).to_string() == "100000")
+
+    // Int comparison operators
+    let price = d("19.99")
+    assert(price > 0)
+    assert(price >= 19)
+    assert(price < 20)
+    assert(price <= 20)
+    assert(price != 20)
+    assert(d("20.00") == 20)
+    assert(d("0.00") == 0)
+    assert(d("-5.5") < 0)
+    assert(d("-5.0") == -5)
+    assert(d("-5.0") >= -5)
+    assert(d("-5.0") <= -5)
 }

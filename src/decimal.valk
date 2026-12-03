@@ -68,6 +68,15 @@ use valk.math
         }
         return make_big(big_mul(limbs_of(this[0]), limbs_of(other)), scale, this.negative != other.negative)
     }
+    /// Returns `this * other`, throwing `range` if the resulting scale overflows `i32`.
+    + fn try_mul(other: Decimal) Decimal !Error {
+        let scale = try_scale_i32(this.scale.to(i64) + other.scale) !>
+        if !isset(this.big) && !isset(other.big) {
+            let high, low = this.small.mul_wide(other.small)
+            if high == 0 : return make_small(low, scale, this.negative != other.negative)
+        }
+        return make_big(big_mul(limbs_of(this[0]), limbs_of(other)), scale, this.negative != other.negative)
+    }
     /// Returns `this * other`; backs `a * 3`.
     + fn mul_int(other: int) Decimal $mul {
         return this.mul(from_int(other))
@@ -79,17 +88,41 @@ use valk.math
     /// the scales allow (`1 / 4` is `0.25`, `1.00 / 2` is `0.50`); otherwise it is rounded
     /// `half_even` to 28 significant digits (`1 / 3` is `0.3333333333333333333333333333`). These
     /// are the rules of Python's `decimal` module. Use `div_round` for a quotient with a fixed
-    /// number of decimals. Dividing by zero panics, as it does for integers.
+    /// number of decimals, or `div_precision` for another significant-digit limit. Dividing by
+    /// zero panics, as it does for integers; use `try_div` to get an error instead.
     + fn div(other: Decimal) Decimal $div {
-        if other.is_zero() : panic("Division by zero")
+        return this.try_div_precision(other, DIV_PRECISION, Rounding.half_even) ! panic(E.message)
+    }
+    /// Returns `this / other`; backs `a / 3`. See `div`.
+    + fn div_int(other: int) Decimal $div {
+        return this.div(from_int(other))
+    }
+    /// Non-panicking version of `div`. Throws `range` on division by zero or scale overflow.
+    + fn try_div(other: Decimal) Decimal !Error {
+        return this.try_div_precision(other, DIV_PRECISION, Rounding.half_even) !>
+    }
+
+    /// Returns `this / other` with up to `precision` significant digits, rounded by `mode`.
+    ///
+    /// The quotient is exact when it fits within `precision` significant digits; otherwise it is
+    /// rounded by `mode`. Panics when `other` is zero, `precision` is 0, or the scale overflows;
+    /// use `try_div_precision` to get an error instead.
+    + fn div_precision(other: Decimal, precision: uint, mode: Rounding (Rounding.half_even)) Decimal {
+        return this.try_div_precision(other, precision, mode) ! panic(E.message)
+    }
+    /// Non-panicking version of `div_precision`. Throws `range` on division by zero, invalid
+    /// precision (`0`), or scale overflow.
+    + fn try_div_precision(other: Decimal, precision: uint, mode: Rounding (Rounding.half_even)) Decimal !Error {
+        if other.is_zero() : throw .range("Division by zero")
+        if precision == 0 || precision > i32.$max.to(uint) : throw .range("Precision out of range")
         let ideal = this.scale.to(i64) - other.scale
-        if this.is_zero() : return make_small(0, scale_i32(ideal), false)
-        let shift = digits_of(other).to(i64) - digits_of(this[0]).to(i64) + DIV_PRECISION + 1
+        if this.is_zero() : return make_small(0, try_scale_i32(ideal) !>, false)
+        let shift = digits_of(other).to(i64) - digits_of(this[0]).to(i64) + precision.to(i64) + 1
         let scale = ideal + shift
         let neg = this.negative != other.negative
         let q = ONE_LIMB
         let exact = false
-        if !isset(this.big) && !isset(other.big) && shift <= 60 {
+        if !isset(this.big) && !isset(other.big) && shift >= 0 && shift <= 60 {
             (q, exact) = div_scaled_u64(this.small, shift.to(uint), other.small)
         } else {
             let n = limbs_of(this[0])
@@ -106,24 +139,25 @@ use valk.math
         if !exact {
             // A sticky last digit, so rounding it off later knows the quotient went on
             if q.length == 0 || q[0] % 5 == 0 : big_increment(q)
-        } else {
-            while scale > ideal && q.length > 0 && q[0] % 10 == 0 {
-                big_div_small_in_place(q, 10)
-                scale--
-            }
+        } else if scale > ideal {
+            let stripped: uint = 0
+            (q, stripped) = big_strip_trailing_zeros(q, (scale - ideal).to(uint))
+            scale -= stripped.to(i64)
         }
-        return fix_precision(q, scale, neg)
-    }
-    /// Returns `this / other`; backs `a / 3`. See `div`.
-    + fn div_int(other: int) Decimal $div {
-        return this.div(from_int(other))
+        return try_fix_precision(q, scale, neg, precision, mode) !>
     }
 
     /// Returns `this / other` with `scale` decimals, rounded by `mode`.
     ///
-    /// `decimal.parse("10").div_round(decimal.parse("3"), 2)` is `3.33`. Dividing by zero panics.
+    /// `decimal.parse("10").div_round(decimal.parse("3"), 2)` is `3.33`. Dividing by zero panics;
+    /// use `try_div_round` to get an error instead.
     + fn div_round(other: Decimal, scale: i32, mode: Rounding (Rounding.half_even)) Decimal {
-        if other.is_zero() : panic("Division by zero")
+        return this.try_div_round(other, scale, mode) ! panic(E.message)
+    }
+    /// Non-panicking version of `div_round`. Throws `range` on division by zero.
+    + fn try_div_round(other: Decimal, scale: i32, mode: Rounding (Rounding.half_even)) Decimal !Error {
+        if other.is_zero() : throw .range("Division by zero")
+        if this.is_zero() : return make_small(0, scale, false)
         let neg = this.negative != other.negative
         let k = scale.to(i64) - this.scale + other.scale
         if !isset(this.big) && !isset(other.big) {
@@ -142,6 +176,11 @@ use valk.math
                 return make_small(q, scale, neg)
             }
         }
+        if k < 0 && digits_of(this[0]).to(i64) - digits_of(other).to(i64) + k <= -2 {
+            // Exact magnitude is strictly less than 0.1 < 0.5: quotient is 0, remainder below half
+            let up = round_away(mode, neg, false, 1)
+            return make_small(up ? 1 : 0, scale, neg)
+        }
         let n = limbs_of(this[0])
         let d = limbs_of(other)
         if k >= 0 {
@@ -157,6 +196,52 @@ use valk.math
         }
         if round_away(mode, neg, q.length > 0 && q[0] % 2 == 1, cls) : q = big_add(q, ONE_LIMB)
         return make_big(q, scale, neg)
+    }
+
+    /// Returns the exact integer quotient (truncated toward zero) and remainder `(q, r)` such
+    /// that `this == q * other + r` and `|r| < |other|`.
+    ///
+    /// The quotient has scale 0; the remainder has the larger scale of `this` and `other` and the
+    /// sign of `this` (or zero). Dividing by zero panics; use `try_div_rem` to get an error.
+    + fn div_rem(other: Decimal) (Decimal, Decimal) {
+        return this.try_div_rem(other) ! panic(E.message)
+    }
+    /// Non-panicking version of `div_rem`. Throws `range` on division by zero.
+    + fn try_div_rem(other: Decimal) (Decimal, Decimal) !Error {
+        if other.is_zero() : throw .range("Division by zero")
+        let rem_scale = this.scale >= other.scale ? this.scale : other.scale
+        if this.is_zero() : return (make_small(0, 0, false), make_small(0, rem_scale, false))
+        if compare_abs(this[0], other) < 0 {
+            let r = rem_scale == this.scale ? this[0] : this.round(rem_scale)
+            return (make_small(0, 0, false), r)
+        }
+        if !isset(this.big) && !isset(other.big) {
+            let ok1, x = scale_up(this.small, rem_scale.to(i64) - this.scale)
+            let ok2, y = scale_up(other.small, rem_scale.to(i64) - other.scale)
+            if ok1 && ok2 {
+                let q = x / y
+                let r = x % y
+                return (make_small(q, 0, this.negative != other.negative), make_small(r, rem_scale, this.negative))
+            }
+        }
+        let x = big_mul_pow10(limbs_of(this[0]), (rem_scale.to(i64) - this.scale).to(uint))
+        let y = big_mul_pow10(limbs_of(other), (rem_scale.to(i64) - other.scale).to(uint))
+        let q, r = big_divmod(x, y)
+        return (make_big(q, 0, this.negative != other.negative), make_big(r, rem_scale, this.negative))
+    }
+
+    /// Returns the exact remainder of truncating division (`this - trunc(this / other) * other`).
+    ///
+    /// Useful for tick-size and lot-size checks: `price.rem(tick).is_zero()`. Dividing by zero
+    /// panics; use `try_rem` to get an error instead.
+    + fn rem(other: Decimal) Decimal {
+        let _, r = this.div_rem(other)
+        return r
+    }
+    /// Non-panicking version of `rem`. Throws `range` on division by zero.
+    + fn try_rem(other: Decimal) Decimal !Error {
+        let _, r = this.try_div_rem(other) !>
+        return r
     }
 
     /// Returns the value with exactly `scale` decimals: rounded by `mode` when it has more,
@@ -196,14 +281,50 @@ use valk.math
             }
             return make_small(c, scale, this.negative)
         }
-        let c = limbs_of(this[0])
-        while scale > 0 {
-            let q, r = big_divmod_small(c, 10)
-            if r != 0 : break
-            c = q
-            scale--
-        }
-        return make_big(c, scale, this.negative)
+        let c, stripped = big_strip_trailing_zeros(limbs_of(this[0]), scale.to(uint))
+        if stripped == 0 : return this[0]
+        return make_big(c, scale - stripped.to(i32), this.negative)
+    }
+
+    /// Returns the largest integer value less than or equal to this value (`round(0, .floor)`).
+    + fn floor() Decimal {
+        return this.round(0, Rounding.floor)
+    }
+    /// Returns the smallest integer value greater than or equal to this value (`round(0, .ceiling)`).
+    + fn ceil() Decimal {
+        return this.round(0, Rounding.ceiling)
+    }
+
+    /// Returns the value multiplied by `10^n` in O(1) by adjusting the scale.
+    ///
+    /// Positive `n` shifts left (multiplies by `10^n`); negative `n` shifts right (divides by
+    /// `10^-n`). Panics if the resulting scale overflows `i32`; use `try_shift` to get an error.
+    + fn shift(n: i32) Decimal {
+        return this.try_shift(n) ! panic(E.message)
+    }
+    /// Non-panicking version of `shift`. Throws `range` if the resulting scale overflows `i32`.
+    + fn try_shift(n: i32) Decimal !Error {
+        let result = this[0]
+        result.scale = try_scale_i32(this.scale.to(i64) - n.to(i64)) !>
+        return result
+    }
+
+    /// Returns the smaller of `this` and `other`.
+    + fn min(other: Decimal) Decimal {
+        return this.compare(other) <= 0 ? this[0] : other
+    }
+    /// Returns the larger of `this` and `other`.
+    + fn max(other: Decimal) Decimal {
+        return this.compare(other) >= 0 ? this[0] : other
+    }
+    /// Returns the value clamped to the inclusive range `minimum` .. `maximum`.
+    ///
+    /// Panics if `minimum > maximum`.
+    + fn clamp(minimum: Decimal, maximum: Decimal) Decimal {
+        if minimum.compare(maximum) > 0 : panic("The minimum cannot exceed the maximum")
+        if this.compare(minimum) < 0 : return minimum
+        if this.compare(maximum) > 0 : return maximum
+        return this[0]
     }
 
     /// Returns the value without its sign.
@@ -226,6 +347,19 @@ use valk.math
     + fn is_negative() bool {
         return this.negative
     }
+    /// Returns true when the value is strictly above zero.
+    + fn is_positive() bool {
+        return !this.negative && !this.is_zero()
+    }
+    /// Returns true when the value has no non-zero fractional digits (`12`, `12.00`, `0.0`).
+    + fn is_integer() bool {
+        if this.scale <= 0 || this.is_zero() : return true
+        return !has_nonzero_low_digits(this[0], this.scale.to(uint))
+    }
+    /// Returns the number of digits in the unscaled coefficient (1 for zero).
+    + fn precision() uint {
+        return digits_of(this[0])
+    }
     /// Returns -1, 0 or 1 for a value below, at or above zero.
     + fn sign() int {
         if this.is_zero() : return 0
@@ -236,17 +370,49 @@ use valk.math
     ///
     /// A positive exponent is exact: `1.5` to the power 3 is `3.375`. A negative one divides 1 by the
     /// power with `/`, so it rounds to 28 significant digits; zero to a negative power panics as
-    /// a division by zero. Any value to the power 0 is `1`.
+    /// a division by zero. Any value to the power 0 is `1`. Use `try_pow` to get an error instead
+    /// of panicking.
     + fn pow(exponent: int) Decimal {
-        if exponent < 0 : return from_int(1).div(this.pow(0 - exponent))
+        return this.try_pow(exponent) ! panic(E.message)
+    }
+    /// Non-panicking version of `pow`. Throws `range` on zero to a negative power, scale overflow,
+    /// or an exponent whose result exceeds representable scale bounds.
+    + fn try_pow(exponent: int) Decimal !Error {
+        if exponent == 0 : return from_int(1)
+        let neg_exp = exponent < 0
+        let mag: u64 = neg_exp ? (0 - (exponent + 1)).to(u64) + 1 : exponent.to(u64)
+        if this.is_zero() {
+            if neg_exp : throw .range("Division by zero")
+            if this.scale == 0 : return make_small(0, 0, false)
+            let abs_scale: u64 = this.scale < 0 ? (0 - this.scale.to(i64)).to(u64) : this.scale.to(u64)
+            let limit: u64 = this.scale < 0 ? (i32.$max.to(u64) + 1) : i32.$max.to(u64)
+            if mag > limit / abs_scale : throw .range("Decimal scale out of range")
+            let new_scale = this.scale.to(i64) * mag.to(i64)
+            return make_small(0, try_scale_i32(new_scale) !>, false)
+        }
+        // Fast-path |this| == 1
+        if !isset(this.big) && this.small == 1 && this.scale == 0 {
+            return make_small(1, 0, this.negative && (mag & 1 == 1))
+        }
+        if neg_exp && compare_abs(this[0], from_int(1)) == 0 {
+            return make_small(1, 0, this.negative && (mag & 1 == 1))
+        }
+        if this.scale != 0 {
+            let abs_scale: u64 = this.scale < 0 ? (0 - this.scale.to(i64)).to(u64) : this.scale.to(u64)
+            let limit: u64 = this.scale < 0 ? (i32.$max.to(u64) + 1) : i32.$max.to(u64)
+            if mag > limit / abs_scale : throw .range("Decimal scale out of range")
+        } else if mag > 7_150_000_000 {
+            throw .range("Exponent out of range")
+        }
         let result = from_int(1)
         let base = this[0]
-        let rest = exponent.to(uint)
+        let rest = mag
         while rest > 0 {
-            if rest & 1 == 1 : result = result.mul(base)
+            if rest & 1 == 1 : result = result.try_mul(base) !>
             rest = rest >> 1
-            if rest > 0 : base = base.mul(base)
+            if rest > 0 : base = base.try_mul(base) !>
         }
+        if neg_exp : return from_int(1).try_div(result) !>
         return result
     }
 
@@ -255,6 +421,7 @@ use valk.math
     /// Throws `range` for a negative value.
     + fn sqrt(scale: i32, mode: Rounding (Rounding.half_even)) Decimal !Error {
         if this.negative : throw .range("The square root of a negative number")
+        if this.is_zero() : return make_small(0, scale, false)
         // One digit more than asked, with a sticky last digit when the root is not exact, then
         // rounded once: the way Python's decimal avoids rounding twice
         let k = (scale.to(i64) + 1) * 2 - this.scale
@@ -273,12 +440,17 @@ use valk.math
             let high, low = r.mul_wide(r)
             if high != 0 || low != small : inexact = true
             if inexact && r % 5 == 0 : r++
-            return drop_digits(make_small(r, scale + 1, false), 1, mode)
+            let q = r / 10
+            let rem = r % 10
+            if round_away(mode, false, q % 2 == 1, half_class(rem, 10 - rem)) : q++
+            return make_small(q, scale, false)
         }
         let root = big_isqrt(m)
         if big_cmp(big_mul(root, root), m) != 0 : inexact = true
         if inexact && (root.length == 0 || root[0] % 5 == 0) : root = big_add(root, ONE_LIMB)
-        return drop_digits(make_big(root, scale + 1, false), 1, mode)
+        let rem = big_div_small_in_place(root, 10)
+        if round_away(mode, false, root.length > 0 && root[0] % 2 == 1, half_class(rem, 10 - rem)) : big_increment(root)
+        return make_big(root, scale, false)
     }
 
     /// Returns -1, 0 or 1 when this value is below, equal to or above `other`.
@@ -291,13 +463,25 @@ use valk.math
     + fn equals(other: Decimal) bool $eq {
         return this.compare(other) == 0
     }
+    /// Returns whether this value equals the integer `other`; backs `a == 0`.
+    + fn equals_int(other: int) bool $eq {
+        return this.compare(from_int(other)) == 0
+    }
     /// Backs `<`.
     + fn lt(other: Decimal) bool $lt {
         return this.compare(other) < 0
     }
+    /// Backs `a < 0`.
+    + fn lt_int(other: int) bool $lt {
+        return this.compare(from_int(other)) < 0
+    }
     /// Backs `>`.
     + fn gt(other: Decimal) bool $gt {
         return this.compare(other) > 0
+    }
+    /// Backs `a > 0`.
+    + fn gt_int(other: int) bool $gt {
+        return this.compare(from_int(other)) > 0
     }
     /// Returns a hash that is the same for equal values, `1.0` and `1.00` too; backs map keys.
     + fn hash() uint {
@@ -311,13 +495,8 @@ use valk.math
                 scale--
             }
         } else {
-            let limbs = limbs_of(this[0])
-            while true {
-                let q, r = big_divmod_small(limbs, 10)
-                if r != 0 : break
-                limbs = q
-                scale--
-            }
+            let limbs, stripped = big_strip_trailing_zeros(limbs_of(this[0]), uint.$max)
+            scale -= stripped.to(i64)
             let fits, v = big_to_u64(limbs)
             if fits {
                 c = v
@@ -353,6 +532,11 @@ fn digits_of(d: Decimal) uint {
     let big = d.big
     if isset(big) : return big_digits(big)
     return digits_u64(d.small)
+}
+
+fn try_scale_i32(scale: i64) i32 !Error {
+    if scale > i32.$max || scale < i32.$min : throw .range("Decimal scale out of range")
+    return scale.to(i32)
 }
 
 fn scale_i32(scale: i64) i32 {
@@ -392,9 +576,32 @@ fn sum(a: Decimal, b: Decimal, b_neg: bool) Decimal {
     return make_big(big_sub(y, x), scale, b_neg)
 }
 
+fn digit_at(d: Decimal, total: uint, idx: uint) u8 {
+    let from_right = total - 1 - idx
+    let big = d.big
+    if isset(big) {
+        let limb = big[from_right / 9]
+        return ((limb / pow10(from_right % 9).to(u32)) % 10).to(u8)
+    }
+    return ((d.small / pow10(from_right)) % 10).to(u8)
+}
+
+fn has_nonzero_low_digits(d: Decimal, k: uint) bool {
+    if k == 0 || d.is_zero() : return false
+    let big = d.big
+    if isset(big) : return big_has_nonzero_low_digits(big, k)
+    if k > 19 : return true
+    return d.small % pow10(k) != 0
+}
+
 fn compare_abs(a: Decimal, b: Decimal) int {
-    let scale = a.scale >= b.scale ? a.scale : b.scale
+    let az = a.is_zero()
+    let bz = b.is_zero()
+    if az && bz : return 0
+    if az : return -1
+    if bz : return 1
     if !isset(a.big) && !isset(b.big) {
+        let scale = a.scale >= b.scale ? a.scale : b.scale
         let ok, x = scale_up(a.small, scale.to(i64) - a.scale)
         let ok2, y = scale_up(b.small, scale.to(i64) - b.scale)
         // A coefficient that overflows when scaled up is the larger one
@@ -403,9 +610,25 @@ fn compare_abs(a: Decimal, b: Decimal) int {
         if x == y : return 0
         return x < y ? -1 : 1
     }
-    let x = big_mul_pow10(limbs_of(a), (scale.to(i64) - a.scale).to(uint))
-    let y = big_mul_pow10(limbs_of(b), (scale.to(i64) - b.scale).to(uint))
-    return big_cmp(x, y)
+    let da = digits_of(a)
+    let db = digits_of(b)
+    let exp_a = da.to(i64) - a.scale.to(i64)
+    let exp_b = db.to(i64) - b.scale.to(i64)
+    if exp_a != exp_b : return exp_a < exp_b ? -1 : 1
+    let abig = a.big
+    let bbig = b.big
+    if a.scale == b.scale && isset(abig) && isset(bbig) : return big_cmp(abig, bbig)
+    let common = da < db ? da : db
+    let i: uint = 0
+    while i < common {
+        let x = digit_at(a, da, i)
+        let y = digit_at(b, db, i)
+        if x != y : return x < y ? -1 : 1
+        i++
+    }
+    if da == db : return 0
+    if da > db : return has_nonzero_low_digits(a, da - db) ? 1 : 0
+    return has_nonzero_low_digits(b, db - da) ? -1 : 0
 }
 
 // 0: no remainder, 1: below half, 2: exactly half, 3: above half; for a remainder r with
@@ -436,9 +659,18 @@ fn drop_coefficient(a: Array[u32], k: uint) (Array[u32], int) {
     let part = k % 9
     if whole >= a.length {
         if a.length == 0 : return (a, 0)
-        let half = big_mul_pow10(big_from_u64(5), k - 1)
-        let c = big_cmp(a, half)
-        return (Array[u32].new(), c < 0 ? 1 : (c == 0 ? 2 : 3))
+        if whole == a.length && part == 0 {
+            let top = a[a.length - 1]
+            if top < 500_000_000 : return (Array[u32].new(), 1)
+            if top > 500_000_000 : return (Array[u32].new(), 3)
+            let i: uint = 0
+            while i + 1 < a.length {
+                if a[i] != 0 : return (Array[u32].new(), 3)
+                i++
+            }
+            return (Array[u32].new(), 2)
+        }
+        return (Array[u32].new(), 1)
     }
     let low = false
     let high = Array[u32].new(a.length - whole)
@@ -484,23 +716,33 @@ fn drop_digits(d: Decimal, k: uint, mode: Rounding) Decimal {
     return make_big(q, scale, d.negative)
 }
 
-// Rounds a quotient to DIV_PRECISION significant digits; changes q
-fn fix_precision(q: Array[u32], scale: i64, neg: bool) Decimal {
+// Rounds a quotient to `precision` significant digits with `mode`; changes q
+fn try_fix_precision(q: Array[u32], scale: i64, neg: bool, precision: uint, mode: Rounding) Decimal !Error {
     let digits = big_digits(q)
-    if digits <= DIV_PRECISION : return make_big(q, scale_i32(scale), neg)
-    let k = digits - DIV_PRECISION
-    if k > 9 : return drop_digits(make_big(q, scale_i32(scale), neg), k, Rounding.half_even)
-    let p = pow10(k).to(u32)
-    let r = big_div_small_in_place(q, p)
-    if round_away(Rounding.half_even, neg, q.length > 0 && q[0] % 2 == 1, half_class(r, p - r)) {
-        big_increment(q)
-        // 99..9 rounded up to 10..0
-        if big_digits(q) > DIV_PRECISION {
-            big_div_small_in_place(q, 10)
+    if digits <= precision : return make_big(q, try_scale_i32(scale) !>, neg)
+    let k = digits - precision
+    if k <= 9 {
+        let p = pow10(k).to(u32)
+        let r = big_div_small_in_place(q, p)
+        if round_away(mode, neg, q.length > 0 && q[0] % 2 == 1, half_class(r, p - r)) {
+            big_increment(q)
+            // 99..9 rounded up to 10..0
+            if big_digits(q) > precision {
+                big_div_small_in_place(q, 10)
+                k++
+            }
+        }
+        return make_big(q, try_scale_i32(scale - k.to(i64)) !>, neg)
+    }
+    let q2, cls = drop_coefficient(q, k)
+    if round_away(mode, neg, q2.length > 0 && q2[0] % 2 == 1, cls) {
+        big_increment(q2)
+        if big_digits(q2) > precision {
+            big_div_small_in_place(q2, 10)
             k++
         }
     }
-    return make_big(q, scale_i32(scale - k.to(i64)), neg)
+    return make_big(q2, try_scale_i32(scale - k.to(i64)) !>, neg)
 }
 
 // floor(c * 10^shift / d) in base 1e9 limbs, and whether nothing was left over

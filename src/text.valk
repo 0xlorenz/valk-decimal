@@ -1,7 +1,17 @@
 use valk.io
 
-/// The largest exponent `parse` accepts, either way: `1e1000000` reads, `1e1000001` does not.
+/// The largest exponent `parse` accepts by default, either way: `1e1000000` reads, `1e1000001`
+/// does not.
 + value MAX_EXPONENT (1_000_000)
+
+/// Limits for bounded parsing via `parse_with_options`, `parse_bytes_with_options`, and
+/// `parse_prefix_with_options`.
++ struct ParseOptions {
+    /// Maximum absolute exponent allowed in scientific notation (default `MAX_EXPONENT`).
+    + max_exponent: uint (MAX_EXPONENT)
+    /// Maximum total mantissa digits allowed, or `0` for unlimited (default `0`).
+    + max_digits: uint (0)
+}
 
 /// Returns `value` divided by 10 to the power `scale`: `from_int(1999, 2)` is `19.99`.
 + fn from_int(value: int, scale: i32 (0)) Decimal {
@@ -29,12 +39,39 @@ use valk.io
 ///
 /// The value keeps the digits as written, so `"12.50"` has scale 2. No spaces, no thousands
 /// separators. Throws `syntax` for anything else, and `range` for an exponent beyond
-/// `MAX_EXPONENT`.
+/// `MAX_EXPONENT` or a scale outside `i32`.
 + fn parse(text: String) Decimal !Error {
     return parse_bytes(text) !>
 }
 
-fn parse_bytes(text: local &[u8]) Decimal !Error {
+/// Reads a decimal from text with custom `ParseOptions` limits.
++ fn parse_with_options(text: String, options: ParseOptions) Decimal !Error {
+    return parse_bytes_with_options(text, options) !>
+}
+
+/// Zero-copy version of `parse` taking a byte slice (`&[u8]`, `String`, or `ByteBuffer`).
++ fn parse_bytes(text: local &[u8]) Decimal !Error {
+    return parse_bytes_with_options(text, ParseOptions {}) !>
+}
+
+/// Zero-copy version of `parse_with_options` taking a byte slice.
++ fn parse_bytes_with_options(text: local &[u8], options: ParseOptions) Decimal !Error {
+    let value, consumed = parse_prefix_with_options(text, options) !>
+    if consumed != text.length : throw .syntax("Not a decimal number")
+    return value
+}
+
+/// Parses a decimal from the start of `text`, returning `(value, bytes_consumed)`.
+///
+/// Stops before any non-numeric suffix (and does not consume a trailing `e`/`E` unless digits
+/// follow it, so `"2em"` parses `2` and consumes 1 byte). Throws `syntax` if `text` does not start
+/// with a decimal number, and `range` for an out-of-range exponent or scale.
++ fn parse_prefix(text: local &[u8]) (Decimal, uint) !Error {
+    return parse_prefix_with_options(text, ParseOptions {}) !>
+}
+
+/// Bounded version of `parse_prefix` enforcing `options.max_exponent` and `options.max_digits`.
++ fn parse_prefix_with_options(text: local &[u8], options: ParseOptions) (Decimal, uint) !Error {
     let length = text.length
     let i: uint = 0
     let neg = false
@@ -48,10 +85,12 @@ fn parse_bytes(text: local &[u8]) Decimal !Error {
     let frac: uint = 0
     let point = false
     let start = i
+    let max_digits = options.max_digits
     while i < length {
         let ch = text[i]
         if ch >= '0' && ch <= '9' {
             digits++
+            if max_digits > 0 && digits > max_digits : throw .range("Too many digits")
             if significant > 0 || ch != '0' : significant++
             if significant <= 19 : c = c * 10 + (ch - '0')
             if point : frac++
@@ -66,26 +105,53 @@ fn parse_bytes(text: local &[u8]) Decimal !Error {
     if digits == 0 : throw .syntax("Not a decimal number")
     let exp: i64 = 0
     if i < length && (text[i] == 'e' || text[i] == 'E') {
+        let exp_start = i
         i++
         let exp_neg = false
         if i < length && (text[i] == '-' || text[i] == '+') {
             exp_neg = text[i] == '-'
             i++
         }
+        let exp_u: u64 = 0
+        let exp_overflow = false
         let exp_digits: uint = 0
+        let max_exp = options.max_exponent.to(u64)
         while i < length && text[i] >= '0' && text[i] <= '9' {
-            if exp <= MAX_EXPONENT : exp = exp * 10 + (text[i] - '0')
+            let d = (text[i] - '0').to(u64)
+            if !exp_overflow {
+                if exp_u > (u64.$max - d) / 10 {
+                    exp_overflow = true
+                } else {
+                    exp_u = exp_u * 10 + d
+                    if exp_u > max_exp : exp_overflow = true
+                }
+            }
             exp_digits++
             i++
         }
-        if exp_digits == 0 : throw .syntax("Not a decimal number")
-        if exp > MAX_EXPONENT : throw .range("The exponent is too large")
-        if exp_neg : exp = 0 - exp
+        if exp_digits == 0 {
+            // No digits after 'e'/'E': leave the exponent suffix unconsumed for prefix callers
+            i = exp_start
+        } else {
+            if exp_overflow || exp_u > max_exp : throw .range("The exponent is too large")
+            if exp_u > i64.$max.to(u64) : throw .range("Decimal scale out of range")
+            exp = exp_neg ? 0 - exp_u.to(i64) : exp_u.to(i64)
+        }
     }
-    if i < length : throw .syntax("Not a decimal number")
-    let scale = (frac.to(i64) - exp).to(i32)
+    if frac > i64.$max.to(uint) : throw .range("Decimal scale out of range")
+    // Check frac - exp fits in i32 without signed overflow
+    let scale64: i64 = 0
+    if exp < 0 {
+        let pos_exp = (0 - exp).to(u64)
+        let sum = frac.to(u64) + pos_exp
+        if sum < frac.to(u64) || sum > i32.$max.to(u64) : throw .range("Decimal scale out of range")
+        scale64 = sum.to(i64)
+    } else {
+        scale64 = frac.to(i64) - exp
+    }
+    let scale = try_scale_i32(scale64) !>
     if significant <= 19 {
-        return make_small(c, scale, neg)
+        return (make_small(c, scale, neg), i)
     }
     // Too long for a u64: limbs of 9 digits, from the last digit back
     let limbs = Array[u32].new(significant / 9 + 1)
@@ -106,28 +172,67 @@ fn parse_bytes(text: local &[u8]) Decimal !Error {
     }
     if mul > 1 : limbs.append(limb)
     big_trim(limbs)
-    return make_big(limbs, scale, neg)
+    return (make_big(limbs, scale, neg), i)
 }
 
 extend Decimal {
+    /// Returns the exact byte length that `to_string()` writes, in O(1).
+    + fn formatted_length() uint {
+        let len: uint = this.negative ? 1 : 0
+        let n = digits_of(this[0])
+        if this.scale <= 0 {
+            if this.is_zero() : return 1
+            return len + n + (0 - this.scale.to(i64)).to(uint)
+        }
+        let s = this.scale.to(uint)
+        if n > s : return len + n + 1
+        return len + 2 + s
+    }
+
     /// Returns the value as text with all its decimals: `12.50`, `-0.001`, `1000`.
     ///
-    /// Never an exponent: a value with a negative scale gets its zeros written out.
+    /// Never an exponent: a value with a negative scale gets its zeros written out. For values
+    /// with very large exponents, prefer `to_scientific()`.
     + fn to_string() String $auto {
-        let out = ByteBuffer.new(24)
+        let need = this.formatted_length()
+        let out = ByteBuffer.new(need)
         this.write_buffer(out)
         return out.into_string()
+    }
+
+    /// Zero-allocation version of `to_string` writing directly into `out`, returning bytes written.
+    ///
+    /// Throws `range` if `out.length < this.formatted_length()`.
+    + fn to_string_in(out: local mut &[u8]) uint !Error {
+        let need = this.formatted_length()
+        if out.length < need : throw .range("Output buffer is too small")
+        return write_plain_slice(this[0], out)
     }
 
     /// Returns the value as text with exactly `decimals` decimals, rounded by `mode`:
     /// `to_fixed(2)` gives `19.99`, `3.00` or `0.10`.
     + fn to_fixed(decimals: uint, mode: Rounding (Rounding.half_even)) String {
+        if decimals > i32.$max.to(uint) : panic("Decimal scale out of range")
         return this.round(decimals.to(i32), mode).to_string()
+    }
+
+    /// Buffer-reusing version of `to_fixed`, writing directly into `out` and returning bytes
+    /// written. Throws `range` if `decimals > i32.$max` or `out` is too small.
+    + fn to_fixed_in(out: local mut &[u8], decimals: uint, mode: Rounding (Rounding.half_even)) uint !Error {
+        if decimals > i32.$max.to(uint) : throw .range("Decimal scale out of range")
+        return this.round(decimals.to(i32), mode).to_string_in(out) !>
+    }
+
+    /// Writes `to_fixed(decimals, mode)` to `out` and returns the bytes written.
+    + fn to_fixed_into(out: io.Writer, decimals: uint, mode: Rounding (Rounding.half_even)) uint !io.IoError {
+        if decimals > i32.$max.to(uint) : panic("Decimal scale out of range")
+        return this.round(decimals.to(i32), mode).to_string_into(out) !>
     }
 
     /// Writes `to_string()` to `out` and returns the bytes written.
     ///
-    /// A `ByteBuffer` is written directly; any other writer receives the text in one write.
+    /// A `ByteBuffer` is written directly; small values (up to 64 bytes) are formatted in a stack
+    /// buffer before a single write to any other `io.Writer`.
     + fn to_string_into(out: io.Writer) uint !io.IoError {
         match out {
             ByteBuffer as buf => {
@@ -135,30 +240,109 @@ extend Decimal {
                 this.write_buffer(buf)
                 return buf.length - before
             }
-            default => return out.write(this.to_string()) !>
+            default => {
+                if this.formatted_length() <= 64 {
+                    let buf: [u8 x 64] = { 0... }
+                    let len = write_plain_slice(this[0], buf)
+                    return out.write(&buf[0 .. len]) !>
+                }
+                return out.write(this.to_string()) !>
+            }
+        }
+    }
+
+    /// Returns the exact byte length that `to_scientific()` writes, in O(1).
+    + fn scientific_length() uint {
+        let n = digits_of(this[0])
+        let adj_exp = (n - 1).to(i64) - this.scale.to(i64)
+        let abs_exp: u64 = adj_exp < 0 ? (0 - adj_exp).to(u64) : adj_exp.to(u64)
+        return (this.negative ? 1 : 0) + n + (n > 1 ? 1 : 0) + 2 + digits_u64(abs_exp)
+    }
+
+    /// Returns the value in normalized scientific notation, preserving exact scale and digits:
+    /// `1234.50` gives `"1.23450e+3"`, `-0.0015` gives `"-1.5e-3"`, `1e1000000` gives
+    /// `"1e+1000000"`. Safe to use on extreme exponents without expanding zeros.
+    + fn to_scientific() String {
+        let need = this.scientific_length()
+        let out = ByteBuffer.new(need)
+        this.write_scientific_buffer(out)
+        return out.into_string()
+    }
+
+    /// Zero-allocation version of `to_scientific` writing into `out`, returning bytes written.
+    ///
+    /// Throws `range` if `out.length < this.scientific_length()`.
+    + fn to_scientific_in(out: local mut &[u8]) uint !Error {
+        let need = this.scientific_length()
+        if out.length < need : throw .range("Output buffer is too small")
+        return write_scientific_slice(this[0], out)
+    }
+
+    /// Writes `to_scientific()` to `out` and returns the bytes written.
+    + fn to_scientific_into(out: io.Writer) uint !io.IoError {
+        match out {
+            ByteBuffer as buf => {
+                let before = buf.length
+                this.write_scientific_buffer(buf)
+                return buf.length - before
+            }
+            default => {
+                if this.scientific_length() <= 64 {
+                    let buf: [u8 x 64] = { 0... }
+                    let len = write_scientific_slice(this[0], buf)
+                    return out.write(&buf[0 .. len]) !>
+                }
+                return out.write(this.to_scientific()) !>
+            }
         }
     }
 
     fn write_buffer(out: ByteBuffer) {
         let big = this.big
         if isset(big) {
-            // The top limb as it is, the others with their leading zeros
-            let digits = ByteBuffer.new(big.length * 9)
-            let top = big.length - 1
-            digits.write_uint_ascii(big[top])
-            let i = top
-            while i > 0 {
-                i--
-                let limb = big[i]
-                each 0 .. 9 - digits_u64(limb) : digits.write_byte('0')
-                digits.write_uint_ascii(limb)
-            }
-            write_number(out, digits, this.scale, this.negative)
+            write_big_plain_buffer(out, big, this.scale, this.negative)
             return
         }
         let buf: [u8 x 20] = { 0... }
         let n = write_digits(buf, this.small)
         write_number(out, &buf[20 - n .. n], this.scale, this.negative)
+    }
+
+    fn write_scientific_buffer(out: ByteBuffer) {
+        if this.negative : out.write_byte('-')
+        let n = digits_of(this[0])
+        let adj_exp = (n - 1).to(i64) - this.scale.to(i64)
+        let big = this.big
+        if isset(big) {
+            let lbuf: [u8 x 9] = { 0... }
+            let top_len = write_limb_top(lbuf, big[big.length - 1])
+            out.write_byte(lbuf[0])
+            if n > 1 : out.write_byte('.')
+            if top_len > 1 : out.write(&lbuf[1 .. top_len - 1])
+            let i = big.length - 1
+            while i > 0 {
+                i--
+                write_limb_padded(lbuf, big[i])
+                out.write(&lbuf[0 .. 9])
+            }
+        } else {
+            let buf: [u8 x 20] = { 0... }
+            let dlen = write_digits(buf, this.small)
+            let start = 20 - dlen
+            out.write_byte(buf[start])
+            if dlen > 1 {
+                out.write_byte('.')
+                out.write(&buf[start + 1 .. dlen - 1])
+            }
+        }
+        out.write_byte('e')
+        if adj_exp < 0 {
+            out.write_byte('-')
+            out.write_uint_ascii((0 - adj_exp).to(u64))
+        } else {
+            out.write_byte('+')
+            out.write_uint_ascii(adj_exp.to(u64))
+        }
     }
 
     /// Returns the whole part as an integer, the decimals cut off: `-12.9` gives `-12`.
@@ -175,8 +359,23 @@ extend Decimal {
         return c.to(int)
     }
 
-    /// Returns the nearest float.
+    /// Returns the whole part as an unsigned integer, the decimals cut off: `12.9` gives `12`.
+    ///
+    /// Throws `range` when the value is negative or its whole part does not fit a `u64`.
+    + fn to_uint() u64 !Error {
+        if this.negative : throw .range("The value is negative")
+        let whole = this[0]
+        if this.scale > 0 : whole = drop_digits(this[0], this.scale.to(uint), Rounding.down)
+        if isset(whole.big) : throw .range("The value does not fit a u64")
+        let ok, c = scale_up(whole.small, 0 - whole.scale.to(i64))
+        if !ok : throw .range("The value does not fit a u64")
+        return c
+    }
+
+    /// Returns the nearest `f64` (IEEE 754 round-to-nearest-even), returning `+/-Infinity` on
+    /// overflow and `0.0` / `-0.0` on underflow.
     + fn to_float() f64 {
+        if this.is_zero() : return 0.0
         let c = this.small
         let scale = this.scale
         // Both parts exact as floats: one correctly rounded operation
@@ -189,13 +388,98 @@ extend Decimal {
             }
             return this.negative ? 0.0 - f : f
         }
-        let text = ByteBuffer.new(32)
-        let copy = this[0]
-        copy.scale = 0
-        copy.write_buffer(text)
-        text.write_byte('e')
-        text.write_int_ascii(0 - scale.to(int))
-        return text.to_string().to_float() !? 0.0
+        let n = digits_of(this[0])
+        let adj_exp: i64 = (n - 1).to(i64) - scale.to(i64)
+        if adj_exp > 308 : return this.negative ? -1e308 * 10.0 : 1e308 * 10.0
+        if adj_exp < -325 : return this.negative ? -0.0 : 0.0
+
+        // Format normalized [-]d.ddd...e[-]exp into a stack buffer (<= 768 bytes, |exp| <= 325).
+        // Keeping up to 754 significant digits + sticky digit is exact for every IEEE 754 f64 midpoint.
+        let buf: [u8 x 768] = { 0... }
+        let pos: uint = 0
+        if this.negative : buf[pos++] = '-'
+        let max_sig: uint = 754
+        let big = this.big
+        if !isset(big) {
+            let dbuf: [u8 x 20] = { 0... }
+            let dlen = write_digits(dbuf, c)
+            let start = 20 - dlen
+            let end: uint = 20
+            while end > start + 1 && dbuf[end - 1] == '0' : end--
+            buf[pos++] = dbuf[start]
+            if end > start + 1 {
+                buf[pos++] = '.'
+                let j = start + 1
+                while j < end {
+                    buf[pos++] = dbuf[j]
+                    j++
+                }
+            }
+        } else {
+            let emitted: uint = 0
+            let sticky = false
+            let dot_pos: uint = 0
+            let i = big.length
+            let lbuf: [u8 x 9] = { 0... }
+            while i > 0 {
+                i--
+                let limb = big[i]
+                if emitted >= max_sig {
+                    if limb != 0 {
+                        sticky = true
+                        break
+                    }
+                    continue
+                }
+                let llen: uint = 0
+                if i == big.length - 1 {
+                    llen = write_limb_top(lbuf, limb)
+                } else {
+                    write_limb_padded(lbuf, limb)
+                    llen = 9
+                }
+                let j: uint = 0
+                while j < llen {
+                    if emitted < max_sig {
+                        if emitted == 1 {
+                            dot_pos = pos
+                            buf[pos++] = '.'
+                        }
+                        buf[pos++] = lbuf[j]
+                        emitted++
+                    } else if lbuf[j] != '0' {
+                        sticky = true
+                    }
+                    j++
+                }
+            }
+            if sticky {
+                if emitted == 1 {
+                    dot_pos = pos
+                    buf[pos++] = '.'
+                }
+                buf[pos++] = '1'
+            } else if dot_pos > 0 {
+                while pos > dot_pos && buf[pos - 1] == '0' : pos--
+                if pos == dot_pos + 1 : pos = dot_pos
+            }
+        }
+        buf[pos++] = 'e'
+        let abs_exp: u64 = 0
+        if adj_exp < 0 {
+            buf[pos++] = '-'
+            abs_exp = (0 - adj_exp).to(u64)
+        } else {
+            abs_exp = adj_exp.to(u64)
+        }
+        let ebuf: [u8 x 20] = { 0... }
+        let elen = write_digits(ebuf, abs_exp)
+        let k = 20 - elen
+        while k < 20 {
+            buf[pos++] = ebuf[k]
+            k++
+        }
+        return (&buf[0 .. pos]).to_float() ! return this.negative ? -1e308 * 10.0 : 1e308 * 10.0
     }
 
     /// Returns `to_string()`: valk.json writes a Decimal as a JSON string, which keeps every
@@ -222,7 +506,7 @@ fn write_number(out: ByteBuffer, digits: local &[u8], scale: i32, neg: bool) {
     let n = digits.length
     if scale <= 0 {
         out.write(digits)
-        if scale < 0 && !(n == 1 && digits[0] == '0') : each 0 .. (0 - scale).to(uint) : out.write_byte('0')
+        if scale < 0 && !(n == 1 && digits[0] == '0') : each 0 .. (0 - scale.to(i64)).to(uint) : out.write_byte('0')
         return
     }
     let s = scale.to(uint)
@@ -237,7 +521,264 @@ fn write_number(out: ByteBuffer, digits: local &[u8], scale: i32, neg: bool) {
     out.write(digits)
 }
 
-// Writes the digits of value at the end of buf and returns how many
+// Writes a big coefficient directly into a ByteBuffer without allocating an intermediate digits buffer
+fn write_big_plain_buffer(out: ByteBuffer, big: Array[u32], scale: i32, neg: bool) {
+    if neg : out.write_byte('-')
+    let n = big_digits(big)
+    let lbuf: [u8 x 9] = { 0... }
+    if scale <= 0 {
+        let i = big.length
+        while i > 0 {
+            i--
+            if i == big.length - 1 {
+                let llen = write_limb_top(lbuf, big[i])
+                out.write(&lbuf[0 .. llen])
+            } else {
+                write_limb_padded(lbuf, big[i])
+                out.write(&lbuf[0 .. 9])
+            }
+        }
+        if scale < 0 : each 0 .. (0 - scale.to(i64)).to(uint) : out.write_byte('0')
+        return
+    }
+    let s = scale.to(uint)
+    if n <= s {
+        out.write("0.")
+        each 0 .. s - n : out.write_byte('0')
+        let i = big.length
+        while i > 0 {
+            i--
+            if i == big.length - 1 {
+                let llen = write_limb_top(lbuf, big[i])
+                out.write(&lbuf[0 .. llen])
+            } else {
+                write_limb_padded(lbuf, big[i])
+                out.write(&lbuf[0 .. 9])
+            }
+        }
+        return
+    }
+    let int_digits = n - s
+    let emitted: uint = 0
+    let i = big.length
+    while i > 0 {
+        i--
+        let llen: uint = 0
+        if i == big.length - 1 {
+            llen = write_limb_top(lbuf, big[i])
+        } else {
+            write_limb_padded(lbuf, big[i])
+            llen = 9
+        }
+        if emitted < int_digits && emitted + llen >= int_digits {
+            let before = int_digits - emitted
+            out.write(&lbuf[0 .. before])
+            out.write_byte('.')
+            if before < llen : out.write(&lbuf[before .. llen - before])
+        } else {
+            out.write(&lbuf[0 .. llen])
+        }
+        emitted += llen
+    }
+}
+
+// Writes plain decimal representation into `out` (which must have length >= d.formatted_length())
+fn write_plain_slice(d: Decimal, out: local mut &[u8]) uint {
+    let pos: uint = 0
+    if d.negative : out[pos++] = '-'
+    let scale = d.scale
+    let big = d.big
+    if !isset(big) {
+        let dbuf: [u8 x 20] = { 0... }
+        let n = write_digits(dbuf, d.small)
+        let start = 20 - n
+        if scale <= 0 {
+            let k: uint = 0
+            while k < n {
+                out[pos++] = dbuf[start + k]
+                k++
+            }
+            if scale < 0 && d.small != 0 {
+                let zeros = (0 - scale.to(i64)).to(uint)
+                let z: uint = 0
+                while z < zeros {
+                    out[pos++] = '0'
+                    z++
+                }
+            }
+            return pos
+        }
+        let s = scale.to(uint)
+        if n > s {
+            let int_digits = n - s
+            let k: uint = 0
+            while k < int_digits {
+                out[pos++] = dbuf[start + k]
+                k++
+            }
+            out[pos++] = '.'
+            while k < n {
+                out[pos++] = dbuf[start + k]
+                k++
+            }
+            return pos
+        }
+        out[pos++] = '0'
+        out[pos++] = '.'
+        let zeros = s - n
+        let z: uint = 0
+        while z < zeros {
+            out[pos++] = '0'
+            z++
+        }
+        let k: uint = 0
+        while k < n {
+            out[pos++] = dbuf[start + k]
+            k++
+        }
+        return pos
+    }
+    let n = big_digits(big)
+    let lbuf: [u8 x 9] = { 0... }
+    if scale <= 0 {
+        let i = big.length
+        while i > 0 {
+            i--
+            let llen: uint = 0
+            if i == big.length - 1 {
+                llen = write_limb_top(lbuf, big[i])
+            } else {
+                write_limb_padded(lbuf, big[i])
+                llen = 9
+            }
+            let j: uint = 0
+            while j < llen {
+                out[pos++] = lbuf[j]
+                j++
+            }
+        }
+        if scale < 0 {
+            let zeros = (0 - scale.to(i64)).to(uint)
+            let z: uint = 0
+            while z < zeros {
+                out[pos++] = '0'
+                z++
+            }
+        }
+        return pos
+    }
+    let s = scale.to(uint)
+    if n <= s {
+        out[pos++] = '0'
+        out[pos++] = '.'
+        let zeros = s - n
+        let z: uint = 0
+        while z < zeros {
+            out[pos++] = '0'
+            z++
+        }
+        let i = big.length
+        while i > 0 {
+            i--
+            let llen: uint = 0
+            if i == big.length - 1 {
+                llen = write_limb_top(lbuf, big[i])
+            } else {
+                write_limb_padded(lbuf, big[i])
+                llen = 9
+            }
+            let j: uint = 0
+            while j < llen {
+                out[pos++] = lbuf[j]
+                j++
+            }
+        }
+        return pos
+    }
+    let int_digits = n - s
+    let emitted: uint = 0
+    let i = big.length
+    while i > 0 {
+        i--
+        let llen: uint = 0
+        if i == big.length - 1 {
+            llen = write_limb_top(lbuf, big[i])
+        } else {
+            write_limb_padded(lbuf, big[i])
+            llen = 9
+        }
+        let j: uint = 0
+        while j < llen {
+            if emitted == int_digits : out[pos++] = '.'
+            out[pos++] = lbuf[j]
+            emitted++
+            j++
+        }
+    }
+    return pos
+}
+
+// Writes scientific notation into `out` (which must have length >= d.scientific_length())
+fn write_scientific_slice(d: Decimal, out: local mut &[u8]) uint {
+    let pos: uint = 0
+    if d.negative : out[pos++] = '-'
+    let n = digits_of(d)
+    let adj_exp = (n - 1).to(i64) - d.scale.to(i64)
+    let big = d.big
+    if !isset(big) {
+        let dbuf: [u8 x 20] = { 0... }
+        let dlen = write_digits(dbuf, d.small)
+        let start = 20 - dlen
+        out[pos++] = dbuf[start]
+        if dlen > 1 {
+            out[pos++] = '.'
+            let j = start + 1
+            while j < 20 {
+                out[pos++] = dbuf[j]
+                j++
+            }
+        }
+    } else {
+        let lbuf: [u8 x 9] = { 0... }
+        let top_len = write_limb_top(lbuf, big[big.length - 1])
+        out[pos++] = lbuf[0]
+        if n > 1 : out[pos++] = '.'
+        let j: uint = 1
+        while j < top_len {
+            out[pos++] = lbuf[j]
+            j++
+        }
+        let i = big.length - 1
+        while i > 0 {
+            i--
+            write_limb_padded(lbuf, big[i])
+            let k: uint = 0
+            while k < 9 {
+                out[pos++] = lbuf[k]
+                k++
+            }
+        }
+    }
+    out[pos++] = 'e'
+    let abs_exp: u64 = 0
+    if adj_exp < 0 {
+        out[pos++] = '-'
+        abs_exp = (0 - adj_exp).to(u64)
+    } else {
+        out[pos++] = '+'
+        abs_exp = adj_exp.to(u64)
+    }
+    let ebuf: [u8 x 20] = { 0... }
+    let elen = write_digits(ebuf, abs_exp)
+    let k = 20 - elen
+    while k < 20 {
+        out[pos++] = ebuf[k]
+        k++
+    }
+    return pos
+}
+
+// Writes the digits of value at the end of buf (length 20) and returns how many
 fn write_digits(buf: local mut &[u8], value: u64) uint {
     let n: uint = 0
     let rest = value
@@ -248,6 +789,36 @@ fn write_digits(buf: local mut &[u8], value: u64) uint {
         if rest == 0 : break
     }
     return n
+}
+
+// Writes the significant digits of a top limb (1..9 digits) at the start of buf (length >= 9)
+fn write_limb_top(buf: local mut &[u8], value: u32) uint {
+    let tmp: [u8 x 9] = { 0... }
+    let n: uint = 0
+    let rest = value
+    while true {
+        n++
+        tmp[9 - n] = '0' + (rest % 10).to(u8)
+        rest = rest / 10
+        if rest == 0 : break
+    }
+    let i: uint = 0
+    while i < n {
+        buf[i] = tmp[9 - n + i]
+        i++
+    }
+    return n
+}
+
+// Writes exactly 9 zero-padded digits of a non-top limb into buf[0..9]
+fn write_limb_padded(buf: local mut &[u8], value: u32) {
+    let rest = value
+    let i: uint = 9
+    while i > 0 {
+        i--
+        buf[i] = '0' + (rest % 10).to(u8)
+        rest = rest / 10
+    }
 }
 
 fn pow10_f64(k: uint) f64 {

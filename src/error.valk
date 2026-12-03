@@ -1,9 +1,11 @@
-/// Thrown when a value cannot become a `Decimal`, or a `Decimal` cannot become another type.
+/// Thrown when a value cannot become a `Decimal`, an operation's result cannot be represented, or
+/// a `Decimal` cannot be converted or written into a target type or buffer.
 ///
-/// - `syntax(message)`: the text is not a decimal number.
-/// - `range(message)`: the number does not fit: an exponent beyond a million, a float that is NaN
-///   or infinite, a value outside the integer range in `to_int`, or the square root of a negative
-///   number.
+/// - `syntax(message)`: the text or binary payload is not a valid decimal.
+/// - `range(message)`: the number or output does not fit: an exponent or digit count past
+///   `ParseOptions`, a scale outside `i32`, a float that is NaN or infinite, division by zero in
+///   `try_*` methods, a value outside integer range in `to_int`/`to_uint`, the square root of a
+///   negative number, a limb `>= 1_000_000_000`, or an output buffer that is too small.
 + union Error {
     syntax(String)
     range(String)

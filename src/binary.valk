@@ -1,0 +1,296 @@
+use valk.io
+
+// Compact binary wire format:
+//   Byte 0: flags (bit 6 = negative; bits 0..1 = representation tag; all other bits 0)
+//     tag 0: zero, scale 0                         (1 byte)
+//     tag 1: zero, LE i32 scale                    (5 bytes)
+//     tag 2: small u64, LE i32 scale + LE u64 c    (13 bytes)
+//     tag 3: big base-1e9 limbs, LE i32 scale + LE u32 count + count * LE u32 limbs (9 + 4*count bytes)
+
+value BIN_TAG_ZERO (0)
+value BIN_TAG_ZERO_SCALED (1)
+value BIN_TAG_SMALL (2)
+value BIN_TAG_BIG (3)
+value BIN_FLAG_NEG (0x40)
+
+/// Constructs a `Decimal` from unsigned base-1e9 limbs (least-significant first), a `scale`, and
+/// a `negative` flag.
+///
+/// Useful for database `NUMERIC` drivers and binary serializers to construct values without string
+/// formatting or parsing. Trailing high zero limbs are stripped automatically, and coefficients
+/// that fit a `u64` use the inline zero-allocation representation. Throws `range` if any limb is
+/// `>= 1_000_000_000`.
++ fn from_limbs(limbs: local &[u32], scale: i32 (0), negative: bool (false)) Decimal !Error {
+    let i: uint = 0
+    while i < limbs.length {
+        if limbs[i] >= BASE : throw .range("Limb value out of range")
+        i++
+    }
+    let len = limbs.length
+    while len > 0 && limbs[len - 1] == 0 : len--
+    if len == 0 : return make_small(0, scale, false)
+    let copy = Array[u32].new(len)
+    let j: uint = 0
+    while j < len {
+        copy.append(limbs[j])
+        j++
+    }
+    return make_big(copy, scale, negative)
+}
+
+/// Decodes a `Decimal` produced by `to_bytes`, `to_bytes_in`, or `to_bytes_into`.
+///
+/// Throws `syntax` if the buffer is empty, malformed, truncated, or has trailing bytes, and
+/// `range` if any limb is `>= 1_000_000_000`.
++ fn from_bytes(data: local &[u8]) Decimal !Error {
+    let value, consumed = from_bytes_prefix(data) !>
+    if consumed != data.length : throw .syntax("Trailing bytes after binary decimal")
+    return value
+}
+
+/// Decodes a `Decimal` from the start of `data`, returning `(value, bytes_consumed)`.
+///
+/// Validates lengths before allocating to prevent memory amplification on untrusted inputs.
++ fn from_bytes_prefix(data: local &[u8]) (Decimal, uint) !Error {
+    if data.length == 0 : throw .syntax("Empty binary decimal")
+    let flags = data[0]
+    if (flags & 0xbc) != 0 : throw .syntax("Invalid binary decimal flags")
+    let tag = flags & 0x03
+    let neg = (flags & BIN_FLAG_NEG) != 0
+    if tag == BIN_TAG_ZERO {
+        if neg : throw .syntax("Invalid negative zero")
+        return (make_small(0, 0, false), 1)
+    }
+    if tag == BIN_TAG_ZERO_SCALED {
+        if neg : throw .syntax("Invalid negative zero")
+        if data.length < 5 : throw .syntax("Truncated binary decimal")
+        let scale = read_i32_le(data, 1)
+        return (make_small(0, scale, false), 5)
+    }
+    if tag == BIN_TAG_SMALL {
+        if data.length < 13 : throw .syntax("Truncated binary decimal")
+        let scale = read_i32_le(data, 1)
+        let c = read_u64_le(data, 5)
+        if neg && c == 0 : throw .syntax("Invalid negative zero")
+        return (make_small(c, scale, neg), 13)
+    }
+    // tag == BIN_TAG_BIG
+    if data.length < 9 : throw .syntax("Truncated binary decimal")
+    let scale = read_i32_le(data, 1)
+    let count = read_u32_le(data, 5).to(uint)
+    if count == 0 : throw .syntax("Invalid empty limb array")
+    if (data.length - 9) / 4 < count : throw .syntax("Truncated binary decimal")
+    let limbs = Array[u32].new(count)
+    let i: uint = 0
+    while i < count {
+        let limb = read_u32_le(data, 9 + i * 4)
+        if limb >= BASE : throw .range("Limb value out of range")
+        limbs.append(limb)
+        i++
+    }
+    big_trim(limbs)
+    if neg && limbs.length == 0 : throw .syntax("Invalid negative zero")
+    return (make_big(limbs, scale, neg), 9 + count * 4)
+}
+
+extend Decimal {
+    /// Returns the unsigned unscaled coefficient as a `u64` when it fits, avoiding limb conversion.
+    ///
+    /// Combine with `scale` and `is_negative()` for zero-allocation database or binary encoding.
+    /// Throws `range` when the coefficient exceeds `u64.$max`.
+    + fn to_u64_coefficient() u64 !Error {
+        if isset(this.big) : throw .range("Coefficient does not fit a u64")
+        return this.small
+    }
+
+    /// Returns the number of base-1e9 limbs needed to represent this value's unsigned coefficient
+    /// (`0` for zero, `1..3` for inline `u64` values).
+    + fn limb_count() uint {
+        let big = this.big
+        if isset(big) : return big.length
+        if this.small == 0 : return 0
+        if this.small < BASE : return 1
+        if this.small < 1_000_000_000_000_000_000 : return 2
+        return 3
+    }
+
+    /// Writes the unsigned coefficient's base-1e9 limbs (least-significant first) into `out` and
+    /// returns the count written, with zero heap allocations.
+    ///
+    /// Throws `range` if `out.length < this.limb_count()`.
+    + fn limbs_in(out: local mut &[u32]) uint !Error {
+        let need = this.limb_count()
+        if out.length < need : throw .range("Output buffer is too small")
+        let big = this.big
+        if isset(big) {
+            let i: uint = 0
+            while i < need {
+                out[i] = big[i]
+                i++
+            }
+            return need
+        }
+        let rest = this.small
+        let i: uint = 0
+        while rest > 0 {
+            out[i++] = (rest % BASE).to(u32)
+            rest = rest / BASE
+        }
+        return i
+    }
+
+    /// Returns a fresh `Array[u32]` holding the unsigned coefficient's base-1e9 limbs
+    /// (least-significant first; empty for zero).
+    + fn to_limbs() Array[u32] {
+        let need = this.limb_count()
+        let out = Array[u32].new(need)
+        let big = this.big
+        if isset(big) {
+            each big as limb : out.append(limb)
+            return out
+        }
+        let rest = this.small
+        while rest > 0 {
+            out.append((rest % BASE).to(u32))
+            rest = rest / BASE
+        }
+        return out
+    }
+
+    /// Returns the exact byte length of the compact binary encoding produced by `to_bytes`, in O(1).
+    + fn binary_length() uint {
+        let big = this.big
+        if isset(big) : return 9 + big.length * 4
+        if this.small == 0 : return this.scale == 0 ? 1 : 5
+        return 13
+    }
+
+    /// Encodes the value (exact coefficient, scale, and sign) into a compact binary representation.
+    + fn to_bytes() String {
+        let need = this.binary_length()
+        let out = ByteBuffer.new(need)
+        this.write_binary_buffer(out)
+        return out.into_string()
+    }
+
+    /// Zero-allocation version of `to_bytes` writing directly into `out`, returning bytes written.
+    ///
+    /// Throws `range` if `out.length < this.binary_length()`.
+    + fn to_bytes_in(out: local mut &[u8]) uint !Error {
+        let need = this.binary_length()
+        if out.length < need : throw .range("Output buffer is too small")
+        return write_binary_slice(this[0], out)
+    }
+
+    /// Writes the compact binary encoding to `out` and returns the bytes written.
+    + fn to_bytes_into(out: io.Writer) uint !io.IoError {
+        match out {
+            ByteBuffer as buf => {
+                let before = buf.length
+                this.write_binary_buffer(buf)
+                return buf.length - before
+            }
+            default => {
+                if this.binary_length() <= 64 {
+                    let buf: [u8 x 64] = { 0... }
+                    let len = write_binary_slice(this[0], buf)
+                    return out.write(&buf[0 .. len]) !>
+                }
+                return out.write(this.to_bytes()) !>
+            }
+        }
+    }
+
+    fn write_binary_buffer(out: ByteBuffer) {
+        let big = this.big
+        if !isset(big) {
+            let buf: [u8 x 13] = { 0... }
+            let len = write_binary_slice(this[0], buf)
+            out.write(&buf[0 .. len])
+            return
+        }
+        let flags: u8 = BIN_TAG_BIG | (this.negative ? BIN_FLAG_NEG : 0)
+        let hdr: [u8 x 9] = { 0... }
+        hdr[0] = flags
+        write_i32_le(hdr, 1, this.scale)
+        write_u32_le(hdr, 5, big.length.to(u32))
+        out.write(&hdr[0 .. 9])
+        let lbuf: [u8 x 4] = { 0... }
+        each big as limb {
+            write_u32_le(lbuf, 0, limb)
+            out.write(&lbuf[0 .. 4])
+        }
+    }
+}
+
+fn write_binary_slice(d: Decimal, out: local mut &[u8]) uint {
+    let big = d.big
+    if isset(big) {
+        out[0] = BIN_TAG_BIG | (d.negative ? BIN_FLAG_NEG : 0)
+        write_i32_le(out, 1, d.scale)
+        write_u32_le(out, 5, big.length.to(u32))
+        let pos: uint = 9
+        each big as limb {
+            write_u32_le(out, pos, limb)
+            pos += 4
+        }
+        return pos
+    }
+    if d.small == 0 {
+        if d.scale == 0 {
+            out[0] = BIN_TAG_ZERO
+            return 1
+        }
+        out[0] = BIN_TAG_ZERO_SCALED
+        write_i32_le(out, 1, d.scale)
+        return 5
+    }
+    out[0] = BIN_TAG_SMALL | (d.negative ? BIN_FLAG_NEG : 0)
+    write_i32_le(out, 1, d.scale)
+    write_u64_le(out, 5, d.small)
+    return 13
+}
+
+fn write_u32_le(out: local mut &[u8], offset: uint, v: u32) {
+    out[offset] = (v & 0xff).to(u8)
+    out[offset + 1] = ((v >> 8) & 0xff).to(u8)
+    out[offset + 2] = ((v >> 16) & 0xff).to(u8)
+    out[offset + 3] = ((v >> 24) & 0xff).to(u8)
+}
+
+fn write_i32_le(out: local mut &[u8], offset: uint, v: i32) {
+    write_u32_le(out, offset, v.to(u32))
+}
+
+fn write_u64_le(out: local mut &[u8], offset: uint, v: u64) {
+    out[offset] = (v & 0xff).to(u8)
+    out[offset + 1] = ((v >> 8) & 0xff).to(u8)
+    out[offset + 2] = ((v >> 16) & 0xff).to(u8)
+    out[offset + 3] = ((v >> 24) & 0xff).to(u8)
+    out[offset + 4] = ((v >> 32) & 0xff).to(u8)
+    out[offset + 5] = ((v >> 40) & 0xff).to(u8)
+    out[offset + 6] = ((v >> 48) & 0xff).to(u8)
+    out[offset + 7] = ((v >> 56) & 0xff).to(u8)
+}
+
+fn read_u32_le(data: local &[u8], offset: uint) u32 {
+    return data[offset].to(u32) |
+        (data[offset + 1].to(u32) << 8) |
+        (data[offset + 2].to(u32) << 16) |
+        (data[offset + 3].to(u32) << 24)
+}
+
+fn read_i32_le(data: local &[u8], offset: uint) i32 {
+    return read_u32_le(data, offset).to(i32)
+}
+
+fn read_u64_le(data: local &[u8], offset: uint) u64 {
+    return data[offset].to(u64) |
+        (data[offset + 1].to(u64) << 8) |
+        (data[offset + 2].to(u64) << 16) |
+        (data[offset + 3].to(u64) << 24) |
+        (data[offset + 4].to(u64) << 32) |
+        (data[offset + 5].to(u64) << 40) |
+        (data[offset + 6].to(u64) << 48) |
+        (data[offset + 7].to(u64) << 56)
+}

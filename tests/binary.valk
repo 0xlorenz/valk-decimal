@@ -1,0 +1,216 @@
+use decimal
+use valk.io
+
+class BinWriter is io.Writer {
+    buf: ByteBuffer
+    writes: uint
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.writes++
+        this.buf.write(data)
+        return data.length
+    }
+}
+
+test "Raw parts interop (u64 coefficient and base-1e9 limbs)" {
+    let zero = decimal.from_int(0)
+    assert((zero.to_u64_coefficient() !? 99) == 0)
+    assert(zero.limb_count() == 0)
+    assert(zero.to_limbs().length == 0)
+
+    let price = decimal.parse("-19.99") !? decimal.Decimal {}
+    assert((price.to_u64_coefficient() !? 0) == 1999)
+    assert(price.scale == 2 && price.is_negative())
+    assert(price.limb_count() == 1)
+    let limb_buf: [u32 x 8] = { 0... }
+    let n = price.limbs_in(limb_buf) !? 0
+    assert(n == 1 && limb_buf[0] == 1999)
+
+    let umax = decimal.from_uint(u64.$max, 4)
+    assert((umax.to_u64_coefficient() !? 0) == u64.$max)
+    assert(umax.limb_count() == 3)
+    n = umax.limbs_in(limb_buf) !? 0
+    assert(n == 3)
+    let rebuilt_umax = decimal.from_limbs(&limb_buf[0 .. n], 4, false) ! {
+        assert(false)
+        return
+    }
+    assert(rebuilt_umax == umax && rebuilt_umax.scale == 4)
+
+    // Big decimal (> u64)
+    let big = decimal.parse("-123456789012345678901234567890.12345") !? decimal.Decimal {}
+    let failed = false
+    big.to_u64_coefficient() ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    let limbs = big.to_limbs()
+    assert(limbs.length == big.limb_count() && limbs.length == 4)
+    n = big.limbs_in(limb_buf) !? 0
+    assert(n == 4)
+    // Mutating returned array must not affect original Decimal
+    limbs[0] = 0
+    assert(big.to_string() == "-123456789012345678901234567890.12345")
+
+    let rebuilt_big = decimal.from_limbs(&limb_buf[0 .. n], big.scale, big.is_negative()) ! {
+        assert(false)
+        return
+    }
+    assert(rebuilt_big == big && rebuilt_big.scale == big.scale && rebuilt_big.to_string() == big.to_string())
+
+    // from_limbs strips trailing high zeros and normalizes negative zero
+    let padded: [u32 x 4] = { 42, 0, 0, 0 }
+    let trimmed = decimal.from_limbs(padded, 2, true) !? decimal.Decimal {}
+    assert(trimmed.to_string() == "-0.42" && (trimmed.to_u64_coefficient() !? 0) == 42)
+    let all_zeros: [u32 x 3] = { 0, 0, 0 }
+    let z = decimal.from_limbs(all_zeros, 2, true) !? decimal.Decimal {}
+    assert(z.is_zero() && !z.is_negative() && z.scale == 2)
+
+    // Validation: limb >= 1_000_000_000 throws .range
+    let bad_limb: [u32 x 1] = { 1_000_000_000 }
+    failed = false
+    decimal.from_limbs(bad_limb, 0, false) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // limbs_in buffer too small
+    let small_buf: [u32 x 2] = { 0... }
+    failed = false
+    big.limbs_in(small_buf) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}
+
+test "Compact binary encoding and decoding" {
+    let cases = Array[decimal.Decimal]{
+        decimal.from_int(0),
+        decimal.from_int(0, 4),
+        decimal.from_int(0, i32.$min),
+        decimal.from_int(0, i32.$max),
+        decimal.parse("19.99") !? decimal.Decimal {},
+        decimal.parse("-19.99") !? decimal.Decimal {},
+        decimal.from_uint(u64.$max, -5),
+        decimal.parse("123456789012345678901234567890.123456789") !? decimal.Decimal {},
+        decimal.parse("-999999999999999999999999999999999999999999999999999999999999.0001") !? decimal.Decimal {}
+    }
+
+    assert(cases[0].binary_length() == 1)
+    assert(cases[1].binary_length() == 5)
+    assert(cases[4].binary_length() == 13)
+
+    let buf: [u8 x 128] = { 0... }
+    each cases as orig {
+        let encoded = orig.to_bytes()
+        assert(encoded.length == orig.binary_length())
+
+        let n = orig.to_bytes_in(buf) ! {
+            assert(false)
+            return
+        }
+        assert(n == encoded.length)
+        assert((&buf[0 .. n]).equals(encoded))
+
+        let decoded = decimal.from_bytes(encoded) ! {
+            assert(false)
+            return
+        }
+        assert(decoded == orig && decoded.scale == orig.scale && decoded.is_negative() == orig.is_negative())
+
+        // Streaming io.Writer path
+        let bb = ByteBuffer.new()
+        assert((orig.to_bytes_into(bb) !? 0) == encoded.length && bb == encoded)
+        let bw = BinWriter { buf: ByteBuffer.new(), writes: 0 }
+        assert((orig.to_bytes_into(bw) !? 0) == encoded.length && bw.buf == encoded)
+    }
+
+    // Multiple values framed in one buffer via from_bytes_prefix
+    let stream = ByteBuffer.new()
+    each cases as item : item.to_bytes_into(stream) _
+    let pos: uint = 0
+    each cases as expected {
+        let val, consumed = decimal.from_bytes_prefix(stream.view(pos, stream.length - pos)) ! {
+            assert(false)
+            return
+        }
+        assert(val == expected && val.scale == expected.scale)
+        pos += consumed
+    }
+    assert(pos == stream.length)
+
+    // Malformed & DoS binary payloads
+    let failed = false
+    decimal.from_bytes("") ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    // Invalid flag bits
+    let bad_flags: [u8 x 1] = { 0x80 }
+    failed = false
+    decimal.from_bytes(bad_flags) ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    // Negative zero tag
+    let neg_zero: [u8 x 1] = { 0x40 }
+    failed = false
+    decimal.from_bytes(neg_zero) ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    // Trailing bytes rejected by from_bytes
+    let trailing: [u8 x 2] = { 0x00, 0x00 }
+    failed = false
+    decimal.from_bytes(trailing) ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    // Truncated small
+    let trunc_small: [u8 x 6] = { 0x02, 0, 0, 0, 0, 1 }
+    failed = false
+    decimal.from_bytes(trunc_small) ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    // DoS payload: huge limb count (0xffff_ffff) in 13-byte buffer rejected before allocation
+    let dos_big: [u8 x 13] = { 0x03, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0 }
+    failed = false
+    decimal.from_bytes(dos_big) ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    // Out-of-range limb in binary payload (>= 1_000_000_000 = 0x3b9aca00)
+    let bad_bin_limb: [u8 x 13] = { 0x03, 0, 0, 0, 0, 1, 0, 0, 0, 0x00, 0xca, 0x9a, 0x3b }
+    failed = false
+    decimal.from_bytes(bad_bin_limb) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // to_bytes_in buffer too small
+    let tiny: [u8 x 4] = { 0... }
+    failed = false
+    cases[4].to_bytes_in(tiny) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}
