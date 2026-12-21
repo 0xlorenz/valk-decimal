@@ -107,11 +107,11 @@ test "Comparisons" {
 test "Map keys" {
     let totals = HashMap[decimal.Decimal, String]{}
     totals.set(d("1.0"), "one")
-    assert((totals.get(d("1.00")) !? "") == "one")
-    assert((totals.get(d("1")) !? "") == "one")
+    assert((totals.get(d("1.00")) ! "") == "one")
+    assert((totals.get(d("1")) ! "") == "one")
     totals.set(d("100"), "hundred")
-    assert((totals.get(d("1E+2")) !? "") == "hundred")
-    assert((totals.get(d("100.000")) !? "") == "hundred")
+    assert((totals.get(d("1E+2")) ! "") == "hundred")
+    assert((totals.get(d("100.000")) ! "") == "hundred")
     assert(!totals.has(d("10")))
     assert(d("0").hash() == d("0.00").hash())
     let big = d("123456789012345678901234567890")
@@ -131,9 +131,9 @@ test "Powers and roots" {
         return
     }
     assert(root.to_string() == "1.4142135624")
-    assert((d("0.25").sqrt(0) !? d("9")).to_string() == "0")
-    assert((d("0.25").sqrt(0, .half_up) !? d("9")).to_string() == "1")
-    assert((d("144").sqrt(2) !? d("9")).to_string() == "12.00")
+    assert((d("0.25").sqrt(0) ! d("9")).to_string() == "0")
+    assert((d("0.25").sqrt(0, .half_up) ! d("9")).to_string() == "1")
+    assert((d("144").sqrt(2) ! d("9")).to_string() == "12.00")
     let sqrt_failed = false
     d("-1").sqrt(2) ! {
         assert(E is .range)
@@ -213,11 +213,11 @@ test "Custom precision division" {
 }
 
 test "Checked arithmetic" {
-    assert((d("10").try_div(d("4")) !? d("0")).to_string() == "2.5")
-    assert((d("10").try_div_round(d("3"), 2) !? d("0")).to_string() == "3.33")
-    assert((d("10").try_div_precision(d("3"), 4) !? d("0")).to_string() == "3.333")
-    assert((d("2").try_pow(10) !? d("0")).to_string() == "1024")
-    assert((d("10").try_rem(d("3")) !? d("0")).to_string() == "1")
+    assert((d("10").try_div(d("4")) ! d("0")).to_string() == "2.5")
+    assert((d("10").try_div_round(d("3"), 2) ! d("0")).to_string() == "3.33")
+    assert((d("10").try_div_precision(d("3"), 4) ! d("0")).to_string() == "3.333")
+    assert((d("2").try_pow(10) ! d("0")).to_string() == "1024")
+    assert((d("10").try_rem(d("3")) ! d("0")).to_string() == "1")
     let q, r = d("10").try_div_rem(d("3")) ! {
         assert(false)
         return

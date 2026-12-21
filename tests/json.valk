@@ -8,7 +8,7 @@ class Invoice {
 }
 
 test "JSON" {
-    let invoice = Invoice { number: "A-1", total: decimal.parse("1234.50") !? decimal.Decimal {}, discount: null }
+    let invoice = Invoice { number: "A-1", total: decimal.parse("1234.50") ! decimal.Decimal {}, discount: null }
     let text = json.encode(invoice)
     assert(text == "{\"number\":\"A-1\",\"total\":\"1234.50\",\"discount\":null}")
 

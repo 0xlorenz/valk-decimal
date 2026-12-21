@@ -14,22 +14,22 @@ class BinWriter is io.Writer {
 
 test "Raw parts interop (u64 coefficient and base-1e9 limbs)" {
     let zero = decimal.from_int(0)
-    assert((zero.to_u64_coefficient() !? 99) == 0)
+    assert((zero.to_u64_coefficient() ! 99) == 0)
     assert(zero.limb_count() == 0)
     assert(zero.to_limbs().length == 0)
 
-    let price = decimal.parse("-19.99") !? decimal.Decimal {}
-    assert((price.to_u64_coefficient() !? 0) == 1999)
+    let price = decimal.parse("-19.99") ! decimal.Decimal {}
+    assert((price.to_u64_coefficient() ! 0) == 1999)
     assert(price.scale == 2 && price.is_negative())
     assert(price.limb_count() == 1)
     let limb_buf: [u32 x 8] = { 0... }
-    let n = price.limbs_in(limb_buf) !? 0
+    let n = price.limbs_in(limb_buf) ! 0
     assert(n == 1 && limb_buf[0] == 1999)
 
     let umax = decimal.from_uint(u64.$max, 4)
-    assert((umax.to_u64_coefficient() !? 0) == u64.$max)
+    assert((umax.to_u64_coefficient() ! 0) == u64.$max)
     assert(umax.limb_count() == 3)
-    n = umax.limbs_in(limb_buf) !? 0
+    n = umax.limbs_in(limb_buf) ! 0
     assert(n == 3)
     let rebuilt_umax = decimal.from_limbs(&limb_buf[0 .. n], 4, false) ! {
         assert(false)
@@ -38,7 +38,7 @@ test "Raw parts interop (u64 coefficient and base-1e9 limbs)" {
     assert(rebuilt_umax == umax && rebuilt_umax.scale == 4)
 
     // Big decimal (> u64)
-    let big = decimal.parse("-123456789012345678901234567890.12345") !? decimal.Decimal {}
+    let big = decimal.parse("-123456789012345678901234567890.12345") ! decimal.Decimal {}
     let failed = false
     big.to_u64_coefficient() ! {
         assert(E is .range)
@@ -48,7 +48,7 @@ test "Raw parts interop (u64 coefficient and base-1e9 limbs)" {
 
     let limbs = big.to_limbs()
     assert(limbs.length == big.limb_count() && limbs.length == 4)
-    n = big.limbs_in(limb_buf) !? 0
+    n = big.limbs_in(limb_buf) ! 0
     assert(n == 4)
     // Mutating returned array must not affect original Decimal
     limbs[0] = 0
@@ -62,10 +62,10 @@ test "Raw parts interop (u64 coefficient and base-1e9 limbs)" {
 
     // from_limbs strips trailing high zeros and normalizes negative zero
     let padded: [u32 x 4] = { 42, 0, 0, 0 }
-    let trimmed = decimal.from_limbs(padded, 2, true) !? decimal.Decimal {}
-    assert(trimmed.to_string() == "-0.42" && (trimmed.to_u64_coefficient() !? 0) == 42)
+    let trimmed = decimal.from_limbs(padded, 2, true) ! decimal.Decimal {}
+    assert(trimmed.to_string() == "-0.42" && (trimmed.to_u64_coefficient() ! 0) == 42)
     let all_zeros: [u32 x 3] = { 0, 0, 0 }
-    let z = decimal.from_limbs(all_zeros, 2, true) !? decimal.Decimal {}
+    let z = decimal.from_limbs(all_zeros, 2, true) ! decimal.Decimal {}
     assert(z.is_zero() && !z.is_negative() && z.scale == 2)
 
     // Validation: limb >= 1_000_000_000 throws .range
@@ -93,11 +93,11 @@ test "Compact binary encoding and decoding" {
         decimal.from_int(0, 4),
         decimal.from_int(0, i32.$min),
         decimal.from_int(0, i32.$max),
-        decimal.parse("19.99") !? decimal.Decimal {},
-        decimal.parse("-19.99") !? decimal.Decimal {},
+        decimal.parse("19.99") ! decimal.Decimal {},
+        decimal.parse("-19.99") ! decimal.Decimal {},
         decimal.from_uint(u64.$max, -5),
-        decimal.parse("123456789012345678901234567890.123456789") !? decimal.Decimal {},
-        decimal.parse("-999999999999999999999999999999999999999999999999999999999999.0001") !? decimal.Decimal {}
+        decimal.parse("123456789012345678901234567890.123456789") ! decimal.Decimal {},
+        decimal.parse("-999999999999999999999999999999999999999999999999999999999999.0001") ! decimal.Decimal {}
     }
 
     assert(cases[0].binary_length() == 1)
@@ -124,9 +124,9 @@ test "Compact binary encoding and decoding" {
 
         // Streaming io.Writer path
         let bb = ByteBuffer.new()
-        assert((orig.to_bytes_into(bb) !? 0) == encoded.length && bb == encoded)
+        assert((orig.to_bytes_into(bb) ! 0) == encoded.length && bb == encoded)
         let bw = BinWriter { buf: ByteBuffer.new(), writes: 0 }
-        assert((orig.to_bytes_into(bw) !? 0) == encoded.length && bw.buf == encoded)
+        assert((orig.to_bytes_into(bw) ! 0) == encoded.length && bw.buf == encoded)
     }
 
     // Multiple values framed in one buffer via from_bytes_prefix
