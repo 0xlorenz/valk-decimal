@@ -177,3 +177,7 @@ separators and spaces in `parse`.
 `python3 tests/crosscheck.py` regenerates `tests/python-samples.txt`, about 12,000 random
 operations answered by Python's `decimal` module; `COUNT=15000 SEED=2 python3 tests/crosscheck.py`
 makes a larger set with other numbers.
+
+## License
+
+[MIT](LICENSE).
