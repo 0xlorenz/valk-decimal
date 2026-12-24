@@ -1,0 +1,439 @@
+use valk.math
+
+// Transcendental functions (exp, ln, log10) and generalized powers (pow_round, pow_decimal).
+// Uses fixed-point arbitrary-precision arithmetic with Ziv guard-digit refinement so every
+// non-trivial transcendental result is correctly rounded for all seven Rounding modes.
+
+value MAX_EXP_ARG (2_302_585)
+
+extend Decimal {
+    /// Returns `e^this` with `scale` decimals, rounded by `mode`.
+    ///
+    /// Throws `range` if `this` is too large (`exp(this) > 10^MAX_EXPONENT`).
+    + fn exp(scale: i32, mode: Rounding (Rounding.half_even)) Decimal !Error {
+        if this.is_zero() : return from_int(1).round(scale, mode)
+        if !this.negative && this.compare(from_int(MAX_EXP_ARG)) > 0 {
+            throw .range("Exponential overflow")
+        }
+        // Negative x: check if exp(x) is strictly below 0.5 * 10^(-scale) in O(1)
+        if this.negative {
+            if scale < 0 {
+                let up = round_away(mode, false, false, 1)
+                return make_small(up ? 1 : 0, scale, false)
+            }
+            let neg_limit = (scale.to(i64) + 1) * 3 + 2
+            if this.abs().compare(from_int(neg_limit.to(int))) >= 0 {
+                let up = round_away(mode, false, false, 1)
+                return make_small(up ? 1 : 0, scale, false)
+            }
+        }
+        // Tiny |x| near 0 when scale >= 0: exp(x) = 1 + x + O(x^2)
+        if scale >= 0 {
+            let x_top = (digits_of(this[0]) - 1).to(i64) - this.scale.to(i64)
+            if x_top < 0 - scale.to(i64) - 2 {
+                if !this.negative {
+                    // 1 < exp(x) < 1 + 0.5 * 10^(-scale)
+                    let base = from_int(1).round(scale)
+                    if round_away(mode, false, false, 1) : return base.add(make_small(1, scale, false))
+                    return base
+                }
+                // 1 - 0.5 * 10^(-scale) < exp(x) < 1
+                let q = from_int(1).round(scale).sub(make_small(1, scale, false))
+                if round_away(mode, false, true, 3) : return from_int(1).round(scale)
+                return q
+            }
+        }
+        let est_f = this.to_float() / 2.302585092994046
+        let k: i64 = (est_f >= 0.0 ? est_f + 0.5 : est_f - 0.5).to(i64)
+        // exp(x) = exp(r) * 10^k with |r| <= ~1.16, so exp(r) < 3.2.
+        // When k + scale < -1, exp(x) * 10^scale < 0.032 < 0.5.
+        if k + scale.to(i64) < -1 {
+            let up = round_away(mode, false, false, 1)
+            return make_small(up ? 1 : 0, scale, false)
+        }
+        let guard: uint = 12
+        while true {
+            let p = (k + scale.to(i64) + guard.to(i64)).to(uint)
+            let r_abs, r_neg = exp_reduce_arg(this[0], k, p)
+            let val = big_exp_fixed(r_abs, r_neg, p)
+            let ok, res = try_round_approx(val, guard, 10_000, scale, false, mode)
+            if ok : return res
+            guard = guard * 2
+        }
+    }
+
+    /// Returns the natural logarithm `ln(this)` with `scale` decimals, rounded by `mode`.
+    ///
+    /// Throws `range` when `this <= 0`.
+    + fn ln(scale: i32, mode: Rounding (Rounding.half_even)) Decimal !Error {
+        if this.negative || this.is_zero() : throw .range("Logarithm of a non-positive number")
+        let cmp1 = this.compare(from_int(1))
+        if cmp1 == 0 : return make_small(0, scale, false)
+        let neg = cmp1 < 0
+        // |ln(this)| <= (|adj_exp| + 1) * 2.303 < 10^11 for all i32 scales
+        if scale < -12 {
+            let up = round_away(mode, neg, false, 1)
+            return make_small(up ? 1 : 0, scale, neg)
+        }
+        // Check tiny |this - 1| so cancellation never collapses m to 1
+        let diff = this.sub(from_int(1))
+        let diff_top = (digits_of(diff) - 1).to(i64) - diff.scale.to(i64)
+        if diff_top <= -2 && diff_top < 0 - scale.to(i64) - 2 {
+            let up = round_away(mode, neg, false, 1)
+            return make_small(up ? 1 : 0, scale, neg)
+        }
+        let guard: uint = 12
+        while true {
+            let base_p: uint = scale > 0 ? scale.to(uint) : 0
+            let p = base_p + guard
+            let val, vneg = big_ln_fixed(this[0], p)
+            let drop = (p.to(i64) - scale.to(i64)).to(uint)
+            let ok, res = try_round_approx(val, drop, 10_000, scale, vneg, mode)
+            if ok : return res
+            guard = guard * 2
+        }
+    }
+
+    /// Returns the base-10 logarithm `log10(this)` with `scale` decimals, rounded by `mode`.
+    ///
+    /// Exact powers of 10 return exact results (`log10(1000)` is `3`). Throws `range` when
+    /// `this <= 0`.
+    + fn log10(scale: i32, mode: Rounding (Rounding.half_even)) Decimal !Error {
+        if this.negative || this.is_zero() : throw .range("Logarithm of a non-positive number")
+        // Fast exact check for exact powers of 10
+        let n = digits_of(this[0])
+        if digit_at(this[0], n, 0) == 1 && !has_nonzero_low_digits(this[0], n - 1) {
+            let k = (n - 1).to(i64) - this.scale.to(i64)
+            return from_int(k.to(int), 0).round(scale, mode)
+        }
+        let neg = this.compare(from_int(1)) < 0
+        if scale < -12 {
+            let up = round_away(mode, neg, false, 1)
+            return make_small(up ? 1 : 0, scale, neg)
+        }
+        let diff = this.sub(from_int(1))
+        let diff_top = (digits_of(diff) - 1).to(i64) - diff.scale.to(i64)
+        if diff_top <= -2 && diff_top < 0 - scale.to(i64) - 2 {
+            let up = round_away(mode, neg, false, 1)
+            return make_small(up ? 1 : 0, scale, neg)
+        }
+        let adj_exp = (n - 1).to(i64) - this.scale.to(i64)
+        let guard: uint = 12
+        while true {
+            let base_p: uint = scale > 0 ? scale.to(uint) : 0
+            let p = base_p + guard
+            let extra: uint = 10
+            let p_work = p + extra
+            // log10(this) = adj_exp + ln(this * 10^(-adj_exp)) / ln(10)
+            let norm = Decimal { small: this.small, big: this.big, scale: (n - 1).to(i32), negative: false }
+            let ln_m, _ = big_ln_fixed(norm, p_work)
+            let ln10 = big_ln10(p_work)
+            let frac, _ = big_divmod(big_mul_pow10(ln_m, p_work), ln10)
+            let val = Array[u32].new()
+            let vneg = false
+            if adj_exp >= 0 {
+                let whole = big_mul_pow10(big_from_u64(adj_exp.to(u64)), p_work)
+                val = big_add(whole, frac)
+                vneg = false
+            } else {
+                let whole = big_mul_pow10(big_from_u64((0 - adj_exp).to(u64)), p_work)
+                if big_cmp(whole, frac) >= 0 {
+                    val = big_sub(whole, frac)
+                    vneg = true
+                } else {
+                    val = big_sub(frac, whole)
+                    vneg = false
+                }
+            }
+            val = big_div_pow10(val, extra)
+            let drop = (p.to(i64) - scale.to(i64)).to(uint)
+            let ok, res = try_round_approx(val, drop, 10_000, scale, vneg, mode)
+            if ok : return res
+            guard = guard * 2
+        }
+    }
+
+    /// Returns `this` raised to integer `exponent` with `scale` decimals, rounded by `mode` in a
+    /// single rounding step (avoiding double-rounding on negative exponents).
+    ///
+    /// Throws `range` on zero to a negative power or scale/exponent overflow.
+    + fn pow_round(exponent: int, scale: i32, mode: Rounding (Rounding.half_even)) Decimal !Error {
+        if exponent == 0 : return from_int(1).round(scale, mode)
+        if exponent > 0 : return this.try_pow(exponent) !>.round(scale, mode)
+        if this.is_zero() : throw .range("Division by zero")
+        let mag: u64 = (0 - (exponent + 1)).to(u64) + 1
+        if compare_abs(this[0], from_int(1)) == 0 {
+            let neg = this.negative && (mag & 1 == 1)
+            return make_small(1, 0, neg).round(scale, mode)
+        }
+        if this.scale != 0 {
+            let abs_scale: u64 = this.scale < 0 ? (0 - this.scale.to(i64)).to(u64) : this.scale.to(u64)
+            let limit: u64 = this.scale < 0 ? (i32.$max.to(u64) + 1) : i32.$max.to(u64)
+            if mag > limit / abs_scale : throw .range("Decimal scale out of range")
+        } else if mag > 7_150_000_000 {
+            throw .range("Exponent out of range")
+        }
+        let denom = from_int(1)
+        let base = this[0]
+        let rest = mag
+        while rest > 0 {
+            if rest & 1 == 1 : denom = denom.try_mul(base) !>
+            rest = rest >> 1
+            if rest > 0 : base = base.try_mul(base) !>
+        }
+        return from_int(1).try_div_round(denom, scale, mode) !>
+    }
+
+    /// Returns `this` raised to decimal `exponent` (`this^exponent`) with `scale` decimals,
+    /// rounded by `mode`.
+    ///
+    /// Integer exponents use exact integer exponentiation; `0.5` uses exact `sqrt`; general
+    /// positive bases with fractional exponents compute `exp(exponent * ln(this))`. Throws
+    /// `range` on zero to a negative power, negative base with non-integer exponent, or overflow.
+    + fn pow_decimal(exponent: Decimal, scale: i32, mode: Rounding (Rounding.half_even)) Decimal !Error {
+        if exponent.is_zero() : return from_int(1).round(scale, mode)
+        if exponent.is_integer() {
+            let ei: ?int = exponent.to_int() ! null
+            if isset(ei) : return this.pow_round(ei, scale, mode) !>
+        }
+        if this.is_zero() {
+            if exponent.negative : throw .range("Division by zero")
+            return make_small(0, scale, false)
+        }
+        if this.negative : throw .range("Negative base with non-integer exponent")
+        if this.compare(from_int(1)) == 0 : return from_int(1).round(scale, mode)
+        if exponent.compare(from_int(5, 1)) == 0 : return this.sqrt(scale, mode) !>
+        // Estimate magnitude via log10(x^y) = y * log10(x) without overflowing f64 on extreme x
+        let nx = digits_of(this[0])
+        let x_adj = (nx - 1).to(i64) - this.scale.to(i64)
+        let xm = Decimal { small: this.small, big: this.big, scale: (nx - 1).to(i32), negative: false }.to_float()
+        let est_ln_x = math.log(xm) + x_adj.to(f64) * 2.302585092994046
+        let exp_f = exponent.to_float()
+        let est_arg = exp_f * est_ln_x
+        if est_arg != est_arg || est_arg > MAX_EXP_ARG.to(f64) : throw .range("Power result overflow")
+        let est_k_f = est_arg / 2.302585092994046
+        if est_k_f < -1.0e9 {
+            let up = round_away(mode, false, false, 1)
+            return make_small(up ? 1 : 0, scale, false)
+        }
+        let k: i64 = (est_k_f >= 0.0 ? est_k_f + 0.5 : est_k_f - 0.5).to(i64)
+        if k + scale.to(i64) < -2 {
+            let up = round_away(mode, false, false, 1)
+            return make_small(up ? 1 : 0, scale, false)
+        }
+        let guard: uint = 16
+        while guard <= 256 {
+            let p = (k + scale.to(i64) + guard.to(i64)).to(uint)
+            let y_top = (digits_of(exponent) - 1).to(i64) - exponent.scale.to(i64)
+            let ln_extra: uint = (y_top > 0 ? y_top.to(uint) : 0) + 12
+            let ln_p = p + ln_extra
+            let ln_abs, ln_neg = big_ln_fixed(this[0], ln_p)
+            // prod = y * ln(x) scaled to 10^p
+            let prod_neg = exponent.negative != ln_neg
+            let prod_raw = big_mul(limbs_of(exponent), ln_abs)
+            let shift = exponent.scale.to(i64) + ln_extra.to(i64)
+            let prod = shift >= 0 ? big_div_pow10(prod_raw, shift.to(uint)) : big_mul_pow10(prod_raw, (0 - shift).to(uint))
+            // Reduce prod - k * ln(10)
+            let r_abs = prod
+            let r_neg = prod_neg
+            if k != 0 {
+                let ln10 = big_ln10(p + 8)
+                let k_neg = k < 0
+                let k_abs: u64 = k_neg ? (0 - k).to(u64) : k.to(u64)
+                let k_ln10 = big_div_pow10(k_abs < BASE ? big_mul_small(ln10, k_abs.to(u32)) : big_mul(ln10, big_from_u64(k_abs)), 8)
+                (r_abs, r_neg) = big_signed_sub(prod, prod_neg, k_ln10, k_neg)
+            }
+            let val = big_exp_fixed(r_abs, r_neg, p)
+            let ok, res = try_round_approx(val, guard, 100_000, scale, false, mode)
+            if ok : return res
+            guard = guard * 2
+        }
+        // Fallback when x^y is an exact decimal (e.g. 16^0.25 = 2.00): round at high precision
+        let p = (k + scale.to(i64) + 64).to(uint)
+        let ln_abs, ln_neg = big_ln_fixed(this[0], p + 16)
+        let prod_neg = exponent.negative != ln_neg
+        let prod_raw = big_mul(limbs_of(exponent), ln_abs)
+        let shift = exponent.scale.to(i64) + 16
+        let prod = shift >= 0 ? big_div_pow10(prod_raw, shift.to(uint)) : big_mul_pow10(prod_raw, (0 - shift).to(uint))
+        let r_abs = prod
+        let r_neg = prod_neg
+        if k != 0 {
+            let ln10 = big_ln10(p + 8)
+            let k_neg = k < 0
+            let k_abs: u64 = k_neg ? (0 - k).to(u64) : k.to(u64)
+            let k_ln10 = big_div_pow10(k_abs < BASE ? big_mul_small(ln10, k_abs.to(u32)) : big_mul(ln10, big_from_u64(k_abs)), 8)
+            (r_abs, r_neg) = big_signed_sub(prod, prod_neg, k_ln10, k_neg)
+        }
+        let val = big_exp_fixed(r_abs, r_neg, p)
+        // Within 10^-50 of an exact integer at scale -> treat as exact integer
+        let q, cls = drop_coefficient(val, 64)
+        let unit = big_mul_pow10(big_from_u64(1), 64)
+        let rem = big_sub(val, big_mul_pow10(q, 64))
+        let tol = big_mul_pow10(big_from_u64(1), 14)
+        if big_cmp(rem, tol) <= 0 : return make_big(q, scale, false)
+        if big_cmp(big_sub(unit, rem), tol) <= 0 {
+            big_increment(q)
+            return make_big(q, scale, false)
+        }
+        if round_away(mode, false, q.length > 0 && q[0] % 2 == 1, cls) : big_increment(q)
+        return make_big(q, scale, false)
+    }
+}
+
+// Signed subtraction: (a, a_neg) - (b, b_neg)
+fn big_signed_sub(a: Array[u32], a_neg: bool, b: Array[u32], b_neg: bool) (Array[u32], bool) {
+    let eff_b_neg = !b_neg
+    if a_neg == eff_b_neg : return (big_add(a, b), a_neg)
+    let cmp = big_cmp(a, b)
+    if cmp == 0 : return (Array[u32].new(), false)
+    if cmp > 0 : return (big_sub(a, b), a_neg)
+    return (big_sub(b, a), eff_b_neg)
+}
+
+// Computes r = x - k * ln(10) scaled by 10^p, returning (|r| * 10^p, r < 0).
+fn exp_reduce_arg(x: Decimal, k: i64, p: uint) (Array[u32], bool) {
+    let shift = p.to(i64) - x.scale.to(i64)
+    let x_scaled = shift >= 0 ? big_mul_pow10(limbs_of(x), shift.to(uint)) : big_div_pow10(limbs_of(x), (0 - shift).to(uint))
+    if k == 0 : return (x_scaled, x.negative)
+    let k_neg = k < 0
+    let k_abs: u64 = k_neg ? (0 - k).to(u64) : k.to(u64)
+    let extra = digits_u64(k_abs) + 6
+    let ln10 = big_ln10(p + extra)
+    let k_ln10 = k_abs < BASE ? big_mul_small(ln10, k_abs.to(u32)) : big_mul(ln10, big_from_u64(k_abs))
+    k_ln10 = big_div_pow10(k_ln10, extra)
+    return big_signed_sub(x_scaled, x.negative, k_ln10, k_neg)
+}
+
+// floor(atanh(1/d) * 10^p) using only small u32 divisions
+fn big_atanh_inv(d: u32, p: uint) Array[u32] {
+    let d2 = d * d
+    let term = big_mul_pow10(big_from_u64(1), p)
+    big_div_small_in_place(term, d)
+    let acc = big_copy(term)
+    let k: u32 = 3
+    while true {
+        big_div_small_in_place(term, d2)
+        if big_is_zero(term) : break
+        let add, _ = big_divmod_small(term, k)
+        if big_is_zero(add) : break
+        acc = big_add(acc, add)
+        k += 2
+    }
+    return acc
+}
+
+// floor(ln(10) * 10^p): ln(10) = 46*atanh(1/31) + 34*atanh(1/49) + 20*atanh(1/161)
+fn big_ln10(p: uint) Array[u32] {
+    let pw = p + 6
+    let t1 = big_mul_small(big_atanh_inv(31, pw), 46)
+    let t2 = big_mul_small(big_atanh_inv(49, pw), 34)
+    let t3 = big_mul_small(big_atanh_inv(161, pw), 20)
+    return big_div_pow10(big_add(big_add(t1, t2), t3), 6)
+}
+
+// Computes exp(±r_abs * 10^-p) * 10^p for |r| <= ~1.2 using halving + Taylor + squaring.
+fn big_exp_fixed(r_abs: Array[u32], r_neg: bool, p: uint) Array[u32] {
+    let extra: uint = 8
+    let pw = p + extra
+    let r = big_mul_pow10(r_abs, extra)
+    let s: uint = 0
+    // Halve until |r| <= 0.001 so Taylor series converges in ~10-25 terms
+    let thresh = big_mul_pow10(big_from_u64(1), pw > 3 ? pw - 3 : 0)
+    if big_cmp(r, thresh) > 0 {
+        s = 11
+        big_div_small_in_place(r, 2048)
+        while big_cmp(r, thresh) > 0 {
+            big_div_small_in_place(r, 2)
+            s++
+        }
+    }
+    let term = big_mul_pow10(big_from_u64(1), pw)
+    let acc = big_copy(term)
+    let k: u32 = 1
+    while true {
+        term = big_div_pow10(big_mul(term, r), pw)
+        big_div_small_in_place(term, k)
+        if big_is_zero(term) : break
+        if r_neg && (k & 1 == 1) {
+            acc = big_sub(acc, term)
+        } else {
+            acc = big_add(acc, term)
+        }
+        k++
+    }
+    let i: uint = 0
+    while i < s {
+        acc = big_div_pow10(big_mul(acc, acc), pw)
+        i++
+    }
+    return big_div_pow10(acc, extra)
+}
+
+// Computes (|ln(d)| * 10^p, ln(d) < 0) for any d > 0, d != 1.
+fn big_ln_fixed(d: Decimal, p: uint) (Array[u32], bool) {
+    let n = digits_of(d)
+    let adj_exp = (n - 1).to(i64) - d.scale.to(i64)
+    let abs_e: u64 = adj_exp < 0 ? (0 - adj_exp).to(u64) : adj_exp.to(u64)
+    let extra = digits_u64(abs_e) + 10
+    let pw = p + extra
+    let shift = pw.to(i64) - (n - 1).to(i64)
+    let m = shift >= 0 ? big_mul_pow10(limbs_of(d), shift.to(uint)) : big_div_pow10(limbs_of(d), (0 - shift).to(uint))
+    // Keep m in [0.3, 3.0] for fast sqrt reduction
+    if big_cmp(m, big_mul_pow10(big_from_u64(3), pw)) > 0 {
+        big_div_small_in_place(m, 10)
+        adj_exp++
+    }
+    let one_p = big_mul_pow10(big_from_u64(1), pw)
+    let thresh = big_mul_pow10(big_from_u64(5), pw > 3 ? pw - 3 : 0)
+    let s: uint = 0
+    while s < 10 {
+        let diff = big_cmp(m, one_p) >= 0 ? big_sub(m, one_p) : big_sub(one_p, m)
+        if big_cmp(diff, thresh) <= 0 : break
+        m = big_isqrt(big_mul_pow10(m, pw))
+        s++
+    }
+    let m_neg = big_cmp(m, one_p) < 0
+    let num = m_neg ? big_sub(one_p, m) : big_sub(m, one_p)
+    let den = big_add(m, one_p)
+    let u, _ = big_divmod(big_mul_pow10(num, pw), den)
+    let u2 = big_div_pow10(big_mul(u, u), pw)
+    let term = big_copy(u)
+    let acc = big_copy(u)
+    let k: u32 = 3
+    while true {
+        term = big_div_pow10(big_mul(term, u2), pw)
+        if big_is_zero(term) : break
+        let add, _ = big_divmod_small(term, k)
+        if big_is_zero(add) : break
+        acc = big_add(acc, add)
+        k += 2
+    }
+    let ln_m = big_mul_small(acc, (1 << (s + 1)).to(u32))
+    if adj_exp == 0 : return (big_div_pow10(ln_m, extra), m_neg)
+    let ln10 = big_ln10(pw)
+    let e_neg = adj_exp < 0
+    let e_abs: u64 = e_neg ? (0 - adj_exp).to(u64) : adj_exp.to(u64)
+    let e_term = e_abs < BASE ? big_mul_small(ln10, e_abs.to(u32)) : big_mul(ln10, big_from_u64(e_abs))
+    // Signed addition: (ln_m, m_neg) + (e_term, e_neg)
+    let res, res_neg = big_signed_sub(ln_m, m_neg, e_term, !e_neg)
+    return (big_div_pow10(res, extra), res_neg)
+}
+
+// Rounds `approx` (representing y * 10^(scale + drop) within ±err) to `scale` if unambiguous.
+fn try_round_approx(approx: Array[u32], drop: uint, err: u64, scale: i32, neg: bool, mode: Rounding) (bool, Decimal) {
+    let q = big_div_pow10(approx, drop)
+    let r = big_sub(approx, big_mul_pow10(q, drop))
+    let err_big = big_from_u64(err)
+    let half = big_mul_pow10(big_from_u64(5), drop - 1)
+    let unit = big_mul_pow10(big_from_u64(1), drop)
+    let cls = 0
+    if big_cmp(r, err_big) > 0 && big_cmp(big_add(r, err_big), half) < 0 {
+        cls = 1
+    } else if big_cmp(r, big_add(half, err_big)) > 0 && big_cmp(big_add(r, err_big), unit) < 0 {
+        cls = 3
+    } else {
+        return (false, make_small(0, 0, false))
+    }
+    if round_away(mode, neg, q.length > 0 && q[0] % 2 == 1, cls) : big_increment(q)
+    return (true, make_big(q, scale, neg))
+}

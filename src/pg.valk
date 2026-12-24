@@ -1,0 +1,308 @@
+// PostgreSQL binary NUMERIC wire format (OID 1700) encoder and decoder.
+//
+// Wire layout (all integers big-endian):
+//   i16 ndigits   : count of base-10000 digits (0..32767)
+//   i16 weight    : base-10000 weight of the first digit (0 for zero)
+//   u16 sign      : 0x0000 positive/zero, 0x4000 negative (0xC000 NaN, 0xD000/0xF000 +/-Inf rejected)
+//   u16 dscale    : display scale (0..16383)
+//   u16[ndigits]  : base-10000 digits (0..9999), most-significant first
+
+value PG_NUMERIC_POS (0x0000)
+value PG_NUMERIC_NEG (0x4000)
+value PG_NUMERIC_NAN (0xC000)
+value PG_NUMERIC_PINF (0xD000)
+value PG_NUMERIC_NINF (0xF000)
+value PG_NUMERIC_DSCALE_MAX (0x3FFF)
+value PG_NBASE (10_000)
+
+/// Decodes a PostgreSQL binary `NUMERIC` wire payload into a `Decimal`.
+///
+/// Preserves exact value and display scale (`dscale`). Throws `syntax` for truncated, malformed,
+/// or trailing-byte payloads, and `range` for `NaN`, `+/-Infinity`, or digits `>= 10000`.
++ fn from_pg_numeric(data: local &[u8]) Decimal !Error {
+    if data.length < 8 : throw .syntax("Truncated PostgreSQL NUMERIC")
+    let ndigits_i16 = read_i16_be(data, 0)
+    let weight_i16 = read_i16_be(data, 2)
+    let sign_u16 = read_u16_be(data, 4)
+    let dscale_u16 = read_u16_be(data, 6)
+    if sign_u16 == PG_NUMERIC_NAN : throw .range("PostgreSQL NUMERIC NaN is not supported")
+    if sign_u16 == PG_NUMERIC_PINF || sign_u16 == PG_NUMERIC_NINF {
+        throw .range("PostgreSQL NUMERIC Infinity is not supported")
+    }
+    if sign_u16 != PG_NUMERIC_POS && sign_u16 != PG_NUMERIC_NEG {
+        throw .syntax("Invalid PostgreSQL NUMERIC sign")
+    }
+    if dscale_u16 > PG_NUMERIC_DSCALE_MAX : throw .syntax("Invalid PostgreSQL NUMERIC dscale")
+    if ndigits_i16 < 0 : throw .syntax("Invalid PostgreSQL NUMERIC digit count")
+    let ndigits = ndigits_i16.to(uint)
+    let expected_len = 8 + ndigits * 2
+    if data.length < expected_len : throw .syntax("Truncated PostgreSQL NUMERIC")
+    if data.length > expected_len : throw .syntax("Trailing bytes after PostgreSQL NUMERIC")
+    let dscale = dscale_u16.to(i32)
+    let neg = sign_u16 == PG_NUMERIC_NEG
+    if ndigits == 0 : return make_small(0, dscale, false)
+    // Validate all digits and locate the non-zero range
+    let first: uint = ndigits
+    let last: uint = 0
+    let i: uint = 0
+    while i < ndigits {
+        let dg = read_u16_be(data, 8 + i * 2)
+        if dg >= PG_NBASE : throw .range("PostgreSQL NUMERIC digit out of range")
+        if dg != 0 {
+            if first == ndigits : first = i
+            last = i + 1
+        }
+        i++
+    }
+    if first == ndigits : return make_small(0, dscale, false)
+    let count = last - first
+    let top_weight = weight_i16.to(i64) - first.to(i64)
+    let low_weight = top_weight - (count - 1).to(i64)
+    let raw_scale = 0 - low_weight * 4
+    // Fast zero-alloc path when count <= 4 (max 10^16 - 1, always fits u64)
+    if count <= 4 {
+        let c: u64 = 0
+        let j = first
+        while j < last {
+            c = c * PG_NBASE + read_u16_be(data, 8 + j * 2).to(u64)
+            j++
+        }
+        if raw_scale == dscale.to(i64) : return make_small(c, dscale, neg)
+        if raw_scale > dscale.to(i64) {
+            let diff = (raw_scale - dscale.to(i64)).to(uint)
+            if diff <= 19 && c % pow10(diff) == 0 {
+                return make_small(c / pow10(diff), dscale, neg)
+            }
+            return make_small(c, try_scale_i32(raw_scale) !>, neg)
+        }
+        let diff = dscale.to(i64) - raw_scale
+        let ok, scaled = scale_up(c, diff)
+        if ok : return make_small(scaled, dscale, neg)
+        if dscale == 0 : return make_small(c, try_scale_i32(raw_scale) !>, neg)
+        return make_big(big_mul_pow10(big_from_u64(c), diff.to(uint)), dscale, neg)
+    }
+    // Arbitrary-precision path
+    let limbs = Array[u32].new(count / 2 + 2)
+    let j = first
+    while j < last {
+        big_mul_add_small(limbs, PG_NBASE, read_u16_be(data, 8 + j * 2).to(u32))
+        j++
+    }
+    if raw_scale == dscale.to(i64) : return make_big(limbs, dscale, neg)
+    if raw_scale > dscale.to(i64) {
+        let diff = (raw_scale - dscale.to(i64)).to(uint)
+        if !big_has_nonzero_low_digits(limbs, diff) {
+            return make_big(big_div_pow10(limbs, diff), dscale, neg)
+        }
+        return make_big(limbs, try_scale_i32(raw_scale) !>, neg)
+    }
+    let diff = dscale.to(i64) - raw_scale
+    if dscale == 0 : return make_big(limbs, try_scale_i32(raw_scale) !>, neg)
+    return make_big(big_mul_pow10(limbs, diff.to(uint)), dscale, neg)
+}
+
+extend Decimal {
+    /// Returns the exact byte length of this value's PostgreSQL binary `NUMERIC` wire encoding.
+    ///
+    /// Throws `range` if scale exceeds `16383`, weight overflows `i16`, or digit groups exceed `32767`.
+    + fn pg_numeric_length() uint !Error {
+        let ndigits, _, _ = pg_numeric_meta(this[0]) !>
+        return 8 + ndigits * 2
+    }
+
+    /// Encodes this value into the PostgreSQL binary `NUMERIC` wire format.
+    ///
+    /// Throws `range` if scale exceeds `16383`, weight overflows `i16`, or digit groups exceed `32767`.
+    + fn to_pg_numeric() String !Error {
+        let need = this.pg_numeric_length() !>
+        let out = ByteBuffer.new(need)
+        if need <= 64 {
+            let buf: [u8 x 64] = { 0... }
+            let len = this.to_pg_numeric_in(buf) !>
+            out.write(&buf[0 .. len])
+            return out.into_string()
+        }
+        let digits, weight, dscale = pg_numeric_encode_big(this[0]) !>
+        let hdr: [u8 x 8] = { 0... }
+        write_i16_be(hdr, 0, digits.length.to(i16))
+        write_i16_be(hdr, 2, weight)
+        write_u16_be(hdr, 4, this.negative ? PG_NUMERIC_NEG : PG_NUMERIC_POS)
+        write_u16_be(hdr, 6, dscale)
+        out.write(&hdr[0 .. 8])
+        let dbuf: [u8 x 2] = { 0... }
+        let i = digits.length
+        while i > 0 {
+            i--
+            write_u16_be(dbuf, 0, digits[i])
+            out.write(&dbuf[0 .. 2])
+        }
+        return out.into_string()
+    }
+
+    /// Zero-allocation version of `to_pg_numeric` writing directly into `out` and returning bytes
+    /// written. Throws `range` if the value exceeds PostgreSQL `NUMERIC` bounds or `out` is too small.
+    + fn to_pg_numeric_in(out: local mut &[u8]) uint !Error {
+        let dscale_i = this.scale > 0 ? this.scale : 0
+        if dscale_i > PG_NUMERIC_DSCALE_MAX : throw .range("Decimal scale exceeds PostgreSQL NUMERIC limit")
+        let dscale = dscale_i.to(u16)
+        if this.is_zero() {
+            if out.length < 8 : throw .range("Output buffer is too small")
+            write_i16_be(out, 0, 0)
+            write_i16_be(out, 2, 0)
+            write_u16_be(out, 4, PG_NUMERIC_POS)
+            write_u16_be(out, 6, dscale)
+            return 8
+        }
+        let n = digits_of(this[0])
+        let scale = this.scale.to(i64)
+        let low_group = floor_div_4(0 - scale)
+        let pad_right = ((0 - scale) - low_group * 4).to(uint)
+        let top_group = floor_div_4((n - 1).to(i64) - scale)
+        if top_group < i16.$min || top_group > i16.$max {
+            throw .range("Decimal exponent exceeds PostgreSQL NUMERIC weight range")
+        }
+        if !isset(this.big) {
+            let ok, scaled = scale_up(this.small, pad_right.to(i64))
+            if ok {
+                let tmp: [u16 x 6] = { 0... }
+                let len: uint = 0
+                let rest = scaled
+                while rest > 0 {
+                    tmp[len++] = (rest % PG_NBASE).to(u16)
+                    rest = rest / PG_NBASE
+                }
+                let start: uint = 0
+                while start < len && tmp[start] == 0 : start++
+                let ndigits = len - start
+                let need = 8 + ndigits * 2
+                if out.length < need : throw .range("Output buffer is too small")
+                write_i16_be(out, 0, ndigits.to(i16))
+                write_i16_be(out, 2, top_group.to(i16))
+                write_u16_be(out, 4, this.negative ? PG_NUMERIC_NEG : PG_NUMERIC_POS)
+                write_u16_be(out, 6, dscale)
+                let pos: uint = 8
+                let i = len
+                while i > start {
+                    i--
+                    write_u16_be(out, pos, tmp[i])
+                    pos += 2
+                }
+                return pos
+            }
+        }
+        let digits, weight, ds = pg_numeric_encode_big(this[0]) !>
+        let need = 8 + digits.length * 2
+        if out.length < need : throw .range("Output buffer is too small")
+        write_i16_be(out, 0, digits.length.to(i16))
+        write_i16_be(out, 2, weight)
+        write_u16_be(out, 4, this.negative ? PG_NUMERIC_NEG : PG_NUMERIC_POS)
+        write_u16_be(out, 6, ds)
+        let pos: uint = 8
+        let i = digits.length
+        while i > 0 {
+            i--
+            write_u16_be(out, pos, digits[i])
+            pos += 2
+        }
+        return pos
+    }
+}
+
+fn pg_numeric_meta(d: Decimal) (uint, i16, u16) !Error {
+    let dscale_i = d.scale > 0 ? d.scale : 0
+    if dscale_i > PG_NUMERIC_DSCALE_MAX : throw .range("Decimal scale exceeds PostgreSQL NUMERIC limit")
+    let dscale = dscale_i.to(u16)
+    if d.is_zero() : return (0, 0, dscale)
+    let n = digits_of(d)
+    let scale = d.scale.to(i64)
+    let low_group = floor_div_4(0 - scale)
+    let pad_right = ((0 - scale) - low_group * 4).to(uint)
+    let top_group = floor_div_4((n - 1).to(i64) - scale)
+    if top_group < i16.$min || top_group > i16.$max {
+        throw .range("Decimal exponent exceeds PostgreSQL NUMERIC weight range")
+    }
+    if !isset(d.big) {
+        let ok, scaled = scale_up(d.small, pad_right.to(i64))
+        if ok {
+            let len: uint = 0
+            let rest = scaled
+            let trailing_zeros: uint = 0
+            let seen_nz = false
+            while rest > 0 {
+                let dg = rest % PG_NBASE
+                rest = rest / PG_NBASE
+                if !seen_nz && dg == 0 {
+                    trailing_zeros++
+                } else {
+                    seen_nz = true
+                }
+                len++
+            }
+            return (len - trailing_zeros, top_group.to(i16), dscale)
+        }
+    }
+    let digits, weight, ds = pg_numeric_encode_big(d) !>
+    return (digits.length, weight, ds)
+}
+
+// Returns LSB-first base-10000 digits (with trailing zero groups stripped), weight, and dscale.
+fn pg_numeric_encode_big(d: Decimal) (Array[u16], i16, u16) !Error {
+    let dscale_i = d.scale > 0 ? d.scale : 0
+    if dscale_i > PG_NUMERIC_DSCALE_MAX : throw .range("Decimal scale exceeds PostgreSQL NUMERIC limit")
+    let n = digits_of(d)
+    let scale = d.scale.to(i64)
+    let low_group = floor_div_4(0 - scale)
+    let pad_right = ((0 - scale) - low_group * 4).to(uint)
+    let top_group = floor_div_4((n - 1).to(i64) - scale)
+    if top_group < i16.$min || top_group > i16.$max {
+        throw .range("Decimal exponent exceeds PostgreSQL NUMERIC weight range")
+    }
+    let work = pad_right > 0 ? big_mul_pow10(limbs_of(d), pad_right) : big_copy(limbs_of(d))
+    let digits = Array[u16].new(work.length * 3)
+    let seen_nz = false
+    while !big_is_zero(work) {
+        let rem = big_div_small_in_place(work, PG_NBASE)
+        if !seen_nz && rem == 0 : continue
+        seen_nz = true
+        digits.append(rem.to(u16))
+    }
+    if digits.length > i16.$max.to(uint) {
+        throw .range("Decimal has too many digits for PostgreSQL NUMERIC")
+    }
+    return (digits, top_group.to(i16), dscale_i.to(u16))
+}
+
+// a = a * mul + add in place, where mul < BASE and add < BASE
+fn big_mul_add_small(a: Array[u32], mul: u32, add: u32) {
+    let carry: u64 = add.to(u64)
+    each a as limb, i {
+        let t = limb.to(u64) * mul + carry
+        a[i] = (t % BASE).to(u32)
+        carry = t / BASE
+    }
+    while carry > 0 {
+        a.append((carry % BASE).to(u32))
+        carry = carry / BASE
+    }
+}
+
+fn floor_div_4(v: i64) i64 $inline {
+    return v >= 0 ? v / 4 : (v - 3) / 4
+}
+
+fn read_u16_be(data: local &[u8], offset: uint) u16 $inline {
+    return (data[offset].to(u16) << 8) | data[offset + 1].to(u16)
+}
+
+fn read_i16_be(data: local &[u8], offset: uint) i16 $inline {
+    return read_u16_be(data, offset).to(i16)
+}
+
+fn write_u16_be(out: local mut &[u8], offset: uint, v: u16) $inline {
+    out[offset] = ((v >> 8) & 0xff).to(u8)
+    out[offset + 1] = (v & 0xff).to(u8)
+}
+
+fn write_i16_be(out: local mut &[u8], offset: uint, v: i16) $inline {
+    write_u16_be(out, offset, v.to(u16))
+}

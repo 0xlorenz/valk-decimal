@@ -45,7 +45,7 @@ use valk.math
 
     /// Returns `this + other`; backs `a + b`. Exact, with the larger scale of the two.
     + fn add(other: Decimal) Decimal $add {
-        return sum(this[0], other, other.negative)
+        return add_signed(this[0], other, other.negative)
     }
     /// Returns `this + other`; backs `a + 5`.
     + fn add_int(other: int) Decimal $add {
@@ -53,7 +53,7 @@ use valk.math
     }
     /// Returns `this - other`; backs `a - b`. Exact, with the larger scale of the two.
     + fn sub(other: Decimal) Decimal $sub {
-        return sum(this[0], other, !other.negative)
+        return add_signed(this[0], other, !other.negative)
     }
     /// Returns `this - other`; backs `a - 5`.
     + fn sub_int(other: int) Decimal $sub {
@@ -120,7 +120,7 @@ use valk.math
         let shift = digits_of(other).to(i64) - digits_of(this[0]).to(i64) + precision.to(i64) + 1
         let scale = ideal + shift
         let neg = this.negative != other.negative
-        let q = ONE_LIMB
+        let q = Array[u32].new()
         let exact = false
         if !isset(this.big) && !isset(other.big) && shift >= 0 && shift <= 60 {
             (q, exact) = div_scaled_u64(this.small, shift.to(uint), other.small)
@@ -132,7 +132,7 @@ use valk.math
             } else {
                 d = big_mul_pow10(d, (0 - shift).to(uint))
             }
-            let r = ONE_LIMB
+            let r = Array[u32].new()
             (q, r) = big_divmod(n, d)
             exact = big_is_zero(r)
         }
@@ -194,7 +194,7 @@ use valk.math
             let c = big_cmp(r, big_sub(d, r))
             cls = c < 0 ? 1 : (c == 0 ? 2 : 3)
         }
-        if round_away(mode, neg, q.length > 0 && q[0] % 2 == 1, cls) : q = big_add(q, ONE_LIMB)
+        if round_away(mode, neg, q.length > 0 && q[0] % 2 == 1, cls) : big_increment(q)
         return make_big(q, scale, neg)
     }
 
@@ -286,6 +286,182 @@ use valk.math
         return make_big(c, scale - stripped.to(i32), this.negative)
     }
 
+    /// Strips all trailing zeros from the coefficient, including before the decimal point:
+    /// `1.500` gives `1.5`, `100.00` gives `1E+2` (scale -2), `0.00` gives `0` (scale 0).
+    ///
+    /// Stops stripping if reducing the scale further would underflow `i32.$min`.
+    + fn normalize() Decimal {
+        if this.is_zero() : return make_small(0, 0, false)
+        let max_strip = (this.scale.to(i64) - i32.$min.to(i64)).to(uint)
+        if max_strip == 0 : return this[0]
+        let big = this.big
+        if !isset(big) {
+            let c = this.small
+            let scale = this.scale.to(i64)
+            let stripped: uint = 0
+            while stripped < max_strip && c % 10 == 0 {
+                c = c / 10
+                scale--
+                stripped++
+            }
+            return make_small(c, scale.to(i32), this.negative)
+        }
+        let c, stripped = big_strip_trailing_zeros(big, max_strip)
+        if stripped == 0 : return this[0]
+        return make_big(c, (this.scale.to(i64) - stripped.to(i64)).to(i32), this.negative)
+    }
+
+    /// Rounds or pads this value to match `other.scale`, using `mode` (`round(other.scale, mode)`).
+    ///
+    /// `decimal.parse("12.345").quantize(decimal.parse("0.01"))` gives `12.34`.
+    + fn quantize(other: Decimal, mode: Rounding (Rounding.half_even)) Decimal {
+        return this.round(other.scale, mode)
+    }
+
+    /// Returns the value rounded to `precision` significant digits using `mode`.
+    ///
+    /// Values with at most `precision` digits are returned unchanged. Panics if `precision == 0`
+    /// or the resulting scale overflows `i32`; use `try_round_sig` to get an error instead.
+    + fn round_sig(precision: uint, mode: Rounding (Rounding.half_even)) Decimal {
+        return this.try_round_sig(precision, mode) ! panic(E.message)
+    }
+    /// Non-panicking version of `round_sig`. Throws `range` if `precision == 0` or the resulting
+    /// scale overflows `i32`.
+    + fn try_round_sig(precision: uint, mode: Rounding (Rounding.half_even)) Decimal !Error {
+        if precision == 0 || precision > i32.$max.to(uint) : throw .range("Precision out of range")
+        if this.is_zero() : return this[0]
+        let n = digits_of(this[0])
+        if n <= precision : return this[0]
+        let k = n - precision
+        let new_scale = try_scale_i32(this.scale.to(i64) - k.to(i64)) !>
+        if !isset(this.big) {
+            let c = this.small
+            let p = pow10(k)
+            let q = c / p
+            let r = c % p
+            if round_away(mode, this.negative, q % 2 == 1, half_class(r, p - r)) {
+                q++
+                if digits_u64(q) > precision {
+                    q = q / 10
+                    new_scale = try_scale_i32(new_scale.to(i64) - 1) !>
+                }
+            }
+            return make_small(q, new_scale, this.negative)
+        }
+        let q, cls = drop_coefficient(limbs_of(this[0]), k)
+        if round_away(mode, this.negative, q.length > 0 && q[0] % 2 == 1, cls) {
+            big_increment(q)
+            if big_digits(q) > precision {
+                big_div_small_in_place(q, 10)
+                new_scale = try_scale_i32(new_scale.to(i64) - 1) !>
+            }
+        }
+        return make_big(q, new_scale, this.negative)
+    }
+
+    /// Rounds this value to the nearest multiple of `step` using `mode` in a single rounding.
+    ///
+    /// Useful for tick-size or cash-increment rounding (`price.round_multiple(d("0.05"))`).
+    /// Panics if `step <= 0` or scale overflows; use `try_round_multiple` for an error instead.
+    + fn round_multiple(step: Decimal, mode: Rounding (Rounding.half_even)) Decimal {
+        return this.try_round_multiple(step, mode) ! panic(E.message)
+    }
+    /// Non-panicking version of `round_multiple`. Throws `range` if `step <= 0` or scale overflows.
+    + fn try_round_multiple(step: Decimal, mode: Rounding (Rounding.half_even)) Decimal !Error {
+        if !step.is_positive() : throw .range("Rounding step must be positive")
+        let units = this.try_div_round(step, 0, mode) !>
+        return units.try_mul(step) !>
+    }
+
+    /// Returns the fractional part of this value (`this - this.truncate(0)`).
+    ///
+    /// `12.345` gives `0.345`, `-12.345` gives `-0.345`, `12.00` gives `0.00`, `1E+3` gives `0`.
+    + fn fract() Decimal {
+        if this.scale <= 0 : return make_small(0, 0, false)
+        return this.sub(this.truncate(0))
+    }
+
+    /// Splits this value into `parts` shares at `scale` decimals whose exact sum equals
+    /// `this.round(scale)` (Fowler's Money Pattern). Remainder units go to the first shares.
+    ///
+    /// Throws `range` if `parts == 0`.
+    + fn allocate(parts: uint, scale: i32 (2)) Array[Decimal] !Error {
+        if parts == 0 : throw .range("Cannot allocate into zero parts")
+        let total = this.round(scale)
+        let units = Decimal { small: total.small, big: total.big, scale: 0, negative: total.negative }
+        let q, r = units.try_div_rem(from_uint(parts.to(u64))) !>
+        let base = Decimal { small: q.small, big: q.big, scale: scale, negative: q.negative }
+        let rem_count = r.abs().to_uint() ! 0
+        let unit = make_small(1, scale, total.negative)
+        let extra = base.add(unit)
+        let out = Array[Decimal].new(parts)
+        let i: uint = 0
+        while i < parts {
+            out.append(i < rem_count ? extra : base)
+            i++
+        }
+        return out
+    }
+
+    /// Splits this value proportionally according to `ratios` at `scale` decimals whose exact sum
+    /// equals `this.round(scale)` (largest-remainder / Hamilton method).
+    ///
+    /// Throws `range` if `ratios` is empty, any ratio is negative, or the sum of ratios is zero.
+    + fn allocate_ratios(ratios: local &[Decimal], scale: i32 (2)) Array[Decimal] !Error {
+        let count = ratios.length
+        if count == 0 : throw .range("Cannot allocate with empty ratios")
+        let ratio_sum = make_small(0, 0, false)
+        let i: uint = 0
+        while i < count {
+            if ratios[i].negative : throw .range("Allocation ratio cannot be negative")
+            ratio_sum = ratio_sum.add(ratios[i])
+            i++
+        }
+        if ratio_sum.is_zero() : throw .range("Sum of allocation ratios must be positive")
+        let total = this.round(scale)
+        let units = Decimal { small: total.small, big: total.big, scale: 0, negative: false }
+        let neg = total.negative
+        let quotients = Array[Decimal].new(count)
+        let remainders = Array[Decimal].new(count)
+        let allocated = make_small(0, 0, false)
+        i = 0
+        while i < count {
+            let num = units.try_mul(ratios[i]) !>
+            let q, r = num.try_div_rem(ratio_sum) !>
+            quotients.append(q)
+            remainders.append(r)
+            allocated = allocated.add(q)
+            i++
+        }
+        let leftover = units.sub(allocated).to_uint() ! 0
+        if leftover > 0 {
+            let order = Array[uint].new(count)
+            i = 0
+            while i < count {
+                order.append(i)
+                i++
+            }
+            order.sort(fn(a: uint, b: uint) bool {
+                return remainders[a].compare(remainders[b]) < 0
+            })
+            let one = make_small(1, 0, false)
+            i = 0
+            while i < leftover && i < count {
+                let idx = order[i]
+                quotients[idx] = quotients[idx].add(one)
+                i++
+            }
+        }
+        let out = Array[Decimal].new(count)
+        i = 0
+        while i < count {
+            let q = quotients[i]
+            out.append(Decimal { small: q.small, big: q.big, scale: scale, negative: neg && !q.is_zero() })
+            i++
+        }
+        return out
+    }
+
     /// Returns the largest integer value less than or equal to this value (`round(0, .floor)`).
     + fn floor() Decimal {
         return this.round(0, Rounding.floor)
@@ -319,9 +495,13 @@ use valk.math
     }
     /// Returns the value clamped to the inclusive range `minimum` .. `maximum`.
     ///
-    /// Panics if `minimum > maximum`.
+    /// Panics if `minimum > maximum`; use `try_clamp` to get an error instead.
     + fn clamp(minimum: Decimal, maximum: Decimal) Decimal {
-        if minimum.compare(maximum) > 0 : panic("The minimum cannot exceed the maximum")
+        return this.try_clamp(minimum, maximum) ! panic(E.message)
+    }
+    /// Non-panicking version of `clamp`. Throws `range` if `minimum > maximum`.
+    + fn try_clamp(minimum: Decimal, maximum: Decimal) Decimal !Error {
+        if minimum.compare(maximum) > 0 : throw .range("The minimum cannot exceed the maximum")
         if this.compare(minimum) < 0 : return minimum
         if this.compare(maximum) > 0 : return maximum
         return this[0]
@@ -425,6 +605,19 @@ use valk.math
         // One digit more than asked, with a sticky last digit when the root is not exact, then
         // rounded once: the way Python's decimal avoids rounding twice
         let k = (scale.to(i64) + 1) * 2 - this.scale
+        if !isset(this.big) && k >= 0 {
+            let ok, scaled = scale_up(this.small, k)
+            if ok {
+                let r = isqrt_u64(scaled)
+                let high, low = r.mul_wide(r)
+                let inexact = high != 0 || low != scaled
+                if inexact && r % 5 == 0 : r++
+                let q = r / 10
+                let rem = r % 10
+                if round_away(mode, false, q % 2 == 1, half_class(rem, 10 - rem)) : q++
+                return make_small(q, scale, false)
+            }
+        }
         let inexact = false
         let m = limbs_of(this[0])
         if k >= 0 {
@@ -447,7 +640,7 @@ use valk.math
         }
         let root = big_isqrt(m)
         if big_cmp(big_mul(root, root), m) != 0 : inexact = true
-        if inexact && (root.length == 0 || root[0] % 5 == 0) : root = big_add(root, ONE_LIMB)
+        if inexact && (root.length == 0 || root[0] % 5 == 0) : big_increment(root)
         let rem = big_div_small_in_place(root, 10)
         if round_away(mode, false, root.length > 0 && root[0] % 2 == 1, half_class(rem, 10 - rem)) : big_increment(root)
         return make_big(root, scale, false)
@@ -487,7 +680,8 @@ use valk.math
     + fn hash() uint {
         let scale = this.scale.to(i64)
         let c: u64 = 0
-        if !isset(this.big) {
+        let big = this.big
+        if !isset(big) {
             c = this.small
             if c == 0 : return 0
             while c % 10 == 0 {
@@ -495,7 +689,7 @@ use valk.math
                 scale--
             }
         } else {
-            let limbs, stripped = big_strip_trailing_zeros(limbs_of(this[0]), uint.$max)
+            let limbs, stripped = big_strip_trailing_zeros(big, uint.$max)
             scale -= stripped.to(i64)
             let fits, v = big_to_u64(limbs)
             if fits {
@@ -512,7 +706,33 @@ use valk.math
     }
 }
 
-global ONE_LIMB: Array[u32] (.{ 1 })
+/// Returns the exact sum of `values` (`0` when empty).
++ fn sum(values: local &[Decimal]) Decimal {
+    let total = make_small(0, 0, false)
+    let i: uint = 0
+    while i < values.length {
+        total = total.add(values[i])
+        i++
+    }
+    return total
+}
+
+/// Returns the arithmetic mean of `values` using `/` (`DIV_PRECISION` significant digits).
+///
+/// Throws `range` when `values` is empty.
++ fn avg(values: local &[Decimal]) Decimal !Error {
+    if values.length == 0 : throw .range("Cannot compute average of empty collection")
+    return sum(values).try_div(from_uint(values.length.to(u64))) !>
+}
+
+/// Returns the arithmetic mean of `values` with `scale` decimals, rounded by `mode` in a single
+/// rounding step.
+///
+/// Throws `range` when `values` is empty.
++ fn avg_round(values: local &[Decimal], scale: i32, mode: Rounding (Rounding.half_even)) Decimal !Error {
+    if values.length == 0 : throw .range("Cannot compute average of empty collection")
+    return sum(values).try_div_round(from_uint(values.length.to(u64)), scale, mode) !>
+}
 
 fn make_small(c: u64, scale: i32, neg: bool) Decimal $inline {
     return Decimal { small: c, scale: scale, negative: neg && c != 0 }
@@ -553,7 +773,7 @@ fn scale_up(c: u64, k: i64) (bool, u64) $inline {
 }
 
 // a + b, with b's sign given
-fn sum(a: Decimal, b: Decimal, b_neg: bool) Decimal {
+fn add_signed(a: Decimal, b: Decimal, b_neg: bool) Decimal {
     let scale = a.scale >= b.scale ? a.scale : b.scale
     if !isset(a.big) && !isset(b.big) {
         let ok, x = scale_up(a.small, scale.to(i64) - a.scale)
@@ -712,7 +932,7 @@ fn drop_digits(d: Decimal, k: uint, mode: Rounding) Decimal {
         return make_small(q, scale, d.negative)
     }
     let q, cls = drop_coefficient(limbs_of(d), k)
-    if round_away(mode, d.negative, q.length > 0 && q[0] % 2 == 1, cls) : q = big_add(q, ONE_LIMB)
+    if round_away(mode, d.negative, q.length > 0 && q[0] % 2 == 1, cls) : big_increment(q)
     return make_big(q, scale, d.negative)
 }
 

@@ -1,0 +1,197 @@
+use decimal
+
+fn pd(text: String) decimal.Decimal {
+    return decimal.parse(text) ! panic("Does not parse: " + text)
+}
+
+fn hex_of(data: local &[u8]) String {
+    let hex = "0123456789abcdef"
+    let out = ByteBuffer.new(data.length * 2)
+    let i: uint = 0
+    while i < data.length {
+        let b = data[i]
+        out.write_byte(hex[(b >> 4).to(uint)])
+        out.write_byte(hex[(b & 0x0f).to(uint)])
+        i++
+    }
+    return out.into_string()
+}
+
+test "PostgreSQL NUMERIC exact wire vectors" {
+    // 0 -> ndigits=0, weight=0, sign=0x0000, dscale=0
+    let enc0 = pd("0").to_pg_numeric() ! ""
+    assert(hex_of(enc0) == "0000000000000000")
+    assert((decimal.from_pg_numeric(enc0) ! pd("9")).to_string() == "0")
+
+    // 0.00 -> ndigits=0, weight=0, sign=0x0000, dscale=2
+    let enc00 = pd("0.00").to_pg_numeric() ! ""
+    assert(hex_of(enc00) == "0000000000000002")
+    let dec00 = decimal.from_pg_numeric(enc00) ! pd("9")
+    assert(dec00.is_zero() && dec00.scale == 2)
+
+    // 19.99 -> ndigits=2, weight=0, sign=0x0000, dscale=2, digits=[19, 9900]
+    let enc19 = pd("19.99").to_pg_numeric() ! ""
+    assert(hex_of(enc19) == "0002000000000002001326ac")
+    let dec19 = decimal.from_pg_numeric(enc19) ! pd("0")
+    assert(dec19.to_string() == "19.99" && dec19.scale == 2)
+
+    // -12345.6789 -> ndigits=3, weight=1, sign=0x4000, dscale=4, digits=[1, 2345, 6789]
+    let enc_neg = pd("-12345.6789").to_pg_numeric() ! ""
+    assert(hex_of(enc_neg) == "0003000140000004000109291a85")
+    let dec_neg = decimal.from_pg_numeric(enc_neg) ! pd("0")
+    assert(dec_neg.to_string() == "-12345.6789" && dec_neg.scale == 4)
+
+    // 0.000012 -> ndigits=1, weight=-2 (0xfffe), sign=0x0000, dscale=6, digits=[1200=0x04b0]
+    let enc_small = pd("0.000012").to_pg_numeric() ! ""
+    assert(hex_of(enc_small) == "0001fffe0000000604b0")
+    let dec_small = decimal.from_pg_numeric(enc_small) ! pd("0")
+    assert(dec_small.to_string() == "0.000012" && dec_small.scale == 6)
+
+    // 1000000 -> ndigits=1, weight=1, sign=0x0000, dscale=0, digits=[100=0x0064]
+    let enc_m = pd("1000000").to_pg_numeric() ! ""
+    assert(hex_of(enc_m) == "00010001000000000064")
+    let dec_m = decimal.from_pg_numeric(enc_m) ! pd("0")
+    assert(dec_m.to_string() == "1000000" && dec_m.scale == 0)
+
+    // 1E+5 -> ndigits=1, weight=1, sign=0x0000, dscale=0, digits=[10=0x000a]
+    let enc_e5 = pd("1E+5").to_pg_numeric() ! ""
+    assert(hex_of(enc_e5) == "0001000100000000000a")
+    let dec_e5 = decimal.from_pg_numeric(enc_e5) ! pd("0")
+    assert(dec_e5 == pd("100000"))
+}
+
+test "PostgreSQL NUMERIC round-trips and zero-alloc buffer encoding" {
+    let cases = Array[decimal.Decimal]{
+        pd("0"),
+        pd("0.0000"),
+        pd("1"),
+        pd("-1"),
+        pd("19.99"),
+        pd("-19.9900"),
+        pd("0.000000000001"),
+        pd("-0.0000000000000000000012345"),
+        decimal.from_uint(u64.$max, 0),
+        decimal.from_uint(u64.$max, 4),
+        pd("123456789012345678901234567890.123456789"),
+        pd("-999999999999999999999999999999999999999999999999999999999999.0001"),
+        pd("1000000000000000000000000000000.00"),
+        pd("1e100"),
+        pd("1e-100")
+    }
+    let buf: [u8 x 256] = { 0... }
+    each cases as orig {
+        let expect_len = orig.pg_numeric_length() ! {
+            assert(false)
+            return
+        }
+        let encoded = orig.to_pg_numeric() ! {
+            assert(false)
+            return
+        }
+        assert(encoded.length == expect_len)
+        let written = orig.to_pg_numeric_in(buf) ! {
+            assert(false)
+            return
+        }
+        assert(written == encoded.length)
+        assert((&buf[0 .. written]).equals(encoded))
+        let decoded = decimal.from_pg_numeric(encoded) ! {
+            assert(false)
+            return
+        }
+        assert(decoded == orig)
+        if orig.scale >= 0 : assert(decoded.scale == orig.scale)
+    }
+}
+
+test "PostgreSQL NUMERIC error handling" {
+    // NaN (sign = 0xC000)
+    let nan_bytes: [u8 x 8] = { 0, 0, 0, 0, 0xc0, 0x00, 0, 0 }
+    let failed = false
+    decimal.from_pg_numeric(nan_bytes) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // +Infinity (sign = 0xD000) and -Infinity (sign = 0xF000)
+    let pinf_bytes: [u8 x 8] = { 0, 0, 0, 0, 0xd0, 0x00, 0, 0 }
+    failed = false
+    decimal.from_pg_numeric(pinf_bytes) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    let ninf_bytes: [u8 x 8] = { 0, 0, 0, 0, 0xf0, 0x00, 0, 0 }
+    failed = false
+    decimal.from_pg_numeric(ninf_bytes) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // Invalid sign, invalid dscale, truncated, trailing bytes, digit >= 10000
+    let bad_sign: [u8 x 8] = { 0, 0, 0, 0, 0x12, 0x34, 0, 0 }
+    failed = false
+    decimal.from_pg_numeric(bad_sign) ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    let bad_dscale: [u8 x 8] = { 0, 0, 0, 0, 0, 0, 0x40, 0x00 }
+    failed = false
+    decimal.from_pg_numeric(bad_dscale) ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    let trunc: [u8 x 4] = { 0, 0, 0, 0 }
+    failed = false
+    decimal.from_pg_numeric(trunc) ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    let trailing: [u8 x 9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    failed = false
+    decimal.from_pg_numeric(trailing) ! {
+        assert(E is .syntax)
+        failed = true
+    }
+    assert(failed)
+
+    let bad_digit: [u8 x 10] = { 0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x10 } // 10000
+    failed = false
+    decimal.from_pg_numeric(bad_digit) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // Encode bounds: scale > 16383, weight overflow, buffer too small
+    failed = false
+    decimal.from_int(1, 20_000).to_pg_numeric() ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    pd("1e200000").to_pg_numeric() ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    let tiny: [u8 x 4] = { 0... }
+    failed = false
+    pd("19.99").to_pg_numeric_in(tiny) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}

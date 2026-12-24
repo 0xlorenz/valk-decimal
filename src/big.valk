@@ -3,7 +3,7 @@
 
 value BASE (1_000_000_000)
 
-global pow10_table: [u64 x 20] ({
+@shared pow10_table: [u64 x 20] (.{
     1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
     10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000,
     100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000,
@@ -15,10 +15,10 @@ fn pow10(k: uint) u64 $inline {
 }
 
 // Digits in `value`, 1 for zero
-fn digits_u64(value: u64) uint {
-    let n: uint = 1
-    while n < 20 && value >= pow10(n) : n++
-    return n
+fn digits_u64(value: u64) uint $inline {
+    if value < 10 : return 1
+    let t = (((63 - value.leading_zeros()) * 1233) >> 12).to(uint)
+    return t + 1 + (value >= pow10(t + 1) ? 1 : 0)
 }
 
 fn big_from_u64(value: u64) Array[u32] {
@@ -354,4 +354,26 @@ fn big_has_nonzero_low_digits(a: Array[u32], k: uint) bool {
         return a[whole] % pow10(part).to(u32) != 0
     }
     return false
+}
+
+fn big_copy(a: Array[u32]) Array[u32] {
+    let out = Array[u32].new(a.length)
+    each a as limb : out.append(limb)
+    return out
+}
+
+// floor(a / 10^k) without mutating `a`
+fn big_div_pow10(a: Array[u32], k: uint) Array[u32] {
+    if k == 0 || a.length == 0 : return a
+    let whole = k / 9
+    if whole >= a.length : return Array[u32].new()
+    let part = k % 9
+    let out = Array[u32].new(a.length - whole)
+    let i = whole
+    while i < a.length {
+        out.append(a[i])
+        i++
+    }
+    if part > 0 : big_div_small_in_place(out, pow10(part).to(u32))
+    return out
 }

@@ -332,3 +332,135 @@ test "Floats" {
     let above_sub_mid = sub_mid + (decimal.parse("1e-2000") ! decimal.Decimal {})
     assert(above_sub_mid.to_float() == 5e-324)
 }
+
+test "ParseOptions grouping and whitespace, and local slice parse" {
+    // parse accepts slices and ByteBuffers directly without allocating a String
+    let line = "amt=42.75;end"
+    assert((decimal.parse(line.view(4, 5)) ! decimal.Decimal {}).to_string() == "42.75")
+    let bb = ByteBuffer.new()
+    bb.write("-99.05")
+    assert((decimal.parse(bb) ! decimal.Decimal {}).to_string() == "-99.05")
+
+    // Underscore grouping
+    let uopts = decimal.ParseOptions { group_sep: '_' }
+    assert((decimal.parse_with_options("1_000_000.50", uopts) ! decimal.Decimal {}).to_string() == "1000000.50")
+    assert((decimal.parse_with_options("-123_456_789_012_345_678_901_234.567_89", uopts) ! decimal.Decimal {}).to_string() == "-123456789012345678901234.56789")
+    each Array[String]{ "_100", "100_", "1__000", "1_.5", "1._5", "1_e5", "_" } as bad {
+        let failed = false
+        decimal.parse_with_options(bad, uopts) ! {
+            assert(E is .syntax)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // Comma grouping + trim_whitespace + prefix stop before non-digit comma
+    let copts = decimal.ParseOptions { group_sep: ',', trim_whitespace: true }
+    assert((decimal.parse_with_options("  1,234,567.89 \t\n", copts) ! decimal.Decimal {}).to_string() == "1234567.89")
+    let pv, pn = decimal.parse_prefix_with_options(" 1,234.56,USD", copts) ! {
+        assert(false)
+        return
+    }
+    assert(pv.to_string() == "1234.56" && pn == 9)
+}
+
+test "Grouped formatting with FormatOptions" {
+    let v = decimal.parse("1234567.895") ! decimal.Decimal {}
+    assert(v.format() == "1,234,567.895")
+    assert(v.format(decimal.FormatOptions { decimals: 2 }) == "1,234,567.90")
+    assert(v.format(decimal.FormatOptions { decimals: 2, rounding: .down }) == "1,234,567.89")
+    assert(v.format(decimal.FormatOptions { decimals: 0 }) == "1,234,568")
+    assert(v.format(decimal.FormatOptions { thousands_sep: '.', decimal_sep: ',', decimals: 2 }) == "1.234.567,90")
+    assert(v.format(decimal.FormatOptions { thousands_sep: '_', group_size: 4 }) == "123_4567.895")
+    assert(v.format(decimal.FormatOptions { thousands_sep: 0 }) == "1234567.895")
+    assert(v.format(decimal.FormatOptions { group_size: 0 }) == "1234567.895")
+    assert(v.format(decimal.FormatOptions { show_plus: true, decimals: 2 }) == "+1,234,567.90")
+
+    assert((decimal.parse("0") ! decimal.Decimal {}).format(decimal.FormatOptions { show_plus: true }) == "0")
+    assert((decimal.parse("-1000.50") ! decimal.Decimal {}).format() == "-1,000.50")
+    assert((decimal.parse("999.99") ! decimal.Decimal {}).format() == "999.99")
+    assert((decimal.parse("0.00123") ! decimal.Decimal {}).format() == "0.00123")
+    assert((decimal.parse("1E+6") ! decimal.Decimal {}).format() == "1,000,000")
+
+    // Big decimal (> 64 bytes formatted)
+    let big = decimal.parse("-1234567890123456789012345678901234567890123456789012345.67") ! decimal.Decimal {}
+    let big_fmt = big.format()
+    assert(big_fmt == "-1,234,567,890,123,456,789,012,345,678,901,234,567,890,123,456,789,012,345.67")
+
+    // format_in and format_into (ByteBuffer and custom Writer, <= 64 and > 64 bytes)
+    let out: [u8 x 128] = { 0... }
+    let n = v.format_in(out, decimal.FormatOptions { decimals: 2 }) ! 0
+    assert(n == 12 && (&out[0 .. n]).equals("1,234,567.90"))
+    let nb = big.format_in(out) ! 0
+    assert(nb == big_fmt.length && (&out[0 .. nb]).equals(big_fmt))
+
+    let bb = ByteBuffer.new()
+    assert((v.format_into(bb, decimal.FormatOptions { decimals: 2 }) ! 0) == 12 && bb == "1,234,567.90")
+    let sw = SliceWriter { buf: ByteBuffer.new(), writes: 0 }
+    assert((v.format_into(sw, decimal.FormatOptions { decimals: 2 }) ! 0) == 12 && sw.writes == 1 && sw.buf == "1,234,567.90")
+    let sw_big = SliceWriter { buf: ByteBuffer.new(), writes: 0 }
+    assert((big.format_into(sw_big) ! 0) == big_fmt.length && sw_big.buf == big_fmt)
+
+    // Errors in format_in
+    let tiny: [u8 x 4] = { 0... }
+    let failed = false
+    v.format_in(tiny) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+    failed = false
+    v.format_in(out, decimal.FormatOptions { decimals: 3_000_000_000 }) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}
+
+test "Engineering notation formatting" {
+    assert((decimal.parse("0") ! decimal.Decimal {}).to_engineering() == "0e+0")
+    assert((decimal.parse("0.00") ! decimal.Decimal {}).to_engineering() == "0.00e+0")
+    assert((decimal.parse("0.000") ! decimal.Decimal {}).to_engineering() == "0e-3")
+    assert((decimal.parse("0.00000") ! decimal.Decimal {}).to_engineering() == "0.00e-3")
+    assert((decimal.parse("1234.50") ! decimal.Decimal {}).to_engineering() == "1.23450e+3")
+    assert((decimal.parse("12345.6") ! decimal.Decimal {}).to_engineering() == "12.3456e+3")
+    assert((decimal.parse("123456") ! decimal.Decimal {}).to_engineering() == "123.456e+3")
+    assert((decimal.parse("1E+4") ! decimal.Decimal {}).to_engineering() == "10e+3")
+    assert((decimal.parse("1E+5") ! decimal.Decimal {}).to_engineering() == "100e+3")
+    assert((decimal.parse("0.00015") ! decimal.Decimal {}).to_engineering() == "150e-6")
+    assert((decimal.parse("-0.0015") ! decimal.Decimal {}).to_engineering() == "-1.5e-3")
+    assert((decimal.parse("1e1000000") ! decimal.Decimal {}).to_engineering() == "10e+999999")
+    assert((decimal.parse("1e-1000000") ! decimal.Decimal {}).to_engineering() == "100e-1000002")
+
+    let samples = Array[String]{
+        "0", "0.00", "0.000", "5", "1234.50", "12345.6", "123456", "1E+4", "0.00015", "-0.0015",
+        "1e1000000", "1e-1000000", "-1234567890123456789012345.67"
+    }
+    let out: [u8 x 128] = { 0... }
+    each samples as s {
+        let orig = decimal.parse(s) ! decimal.Decimal {}
+        let eng = orig.to_engineering()
+        assert(orig.engineering_length() == eng.length)
+        let n = orig.to_engineering_in(out) ! 0
+        assert(n == eng.length && (&out[0 .. n]).equals(eng))
+        let back = decimal.parse_with_options(eng, decimal.ParseOptions { max_exponent: 2_000_000 }) ! {
+            assert(false)
+            return
+        }
+        assert(back == orig)
+    }
+
+    let bb = ByteBuffer.new()
+    let v = decimal.parse("12345.6") ! decimal.Decimal {}
+    assert((v.to_engineering_into(bb) ! 0) == 10 && bb == "12.3456e+3")
+    let sw = SliceWriter { buf: ByteBuffer.new(), writes: 0 }
+    assert((v.to_engineering_into(sw) ! 0) == 10 && sw.writes == 1 && sw.buf == "12.3456e+3")
+
+    let tiny: [u8 x 3] = { 0... }
+    let failed = false
+    v.to_engineering_in(tiny) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}

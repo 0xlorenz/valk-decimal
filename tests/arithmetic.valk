@@ -338,3 +338,181 @@ test "Helpers and int comparisons" {
     assert(d("-5.0") >= -5)
     assert(d("-5.0") <= -5)
 }
+
+test "normalize, quantize, round_sig, round_multiple, fract, try_clamp" {
+    // normalize strips ALL trailing zeros (including integer zeros)
+    let n1 = d("100.00").normalize()
+    assert(n1 == 100 && n1.scale == -2 && n1.to_scientific() == "1e+2")
+    let n2 = d("1200").normalize()
+    assert(n2 == 1200 && n2.scale == -2 && n2.to_scientific() == "1.2e+3")
+    let n3 = d("-1.500").normalize()
+    assert(n3.to_string() == "-1.5" && n3.scale == 1)
+    let n4 = d("0.000").normalize()
+    assert(n4.is_zero() && n4.scale == 0)
+    let n5 = d("123000000000000000000000000000.00000").normalize()
+    assert(n5 == d("123e27") && n5.scale == -27 && n5.to_scientific() == "1.23e+29")
+    let n_min = decimal.from_int(100, i32.$min).normalize()
+    assert(n_min.scale == i32.$min)
+
+    // quantize matches target scale
+    assert(d("12.345").quantize(d("0.01")).to_string() == "12.34")
+    assert(d("12.345").quantize(d("0.01"), .half_up).to_string() == "12.35")
+    assert(d("12.3").quantize(d("0.000")).to_string() == "12.300")
+    assert(d("1234").quantize(d("1E+2")).to_string() == "1200")
+
+    // round_sig & try_round_sig
+    assert(d("12345.67").round_sig(3).to_scientific() == "1.23e+4")
+    assert(d("12345.67").round_sig(3).to_string() == "12300")
+    assert(d("0.0012345").round_sig(3).to_string() == "0.00123")
+    assert(d("0.001235").round_sig(3, .half_even).to_string() == "0.00124")
+    assert(d("0.001235").round_sig(3, .half_down).to_string() == "0.00123")
+    assert(d("9.999").round_sig(3).to_string() == "10.0")
+    assert(d("999.9").round_sig(3).to_scientific() == "1.00e+3")
+    assert(d("-9.999").round_sig(3, .down).to_string() == "-9.99")
+    assert(d("-9.999").round_sig(3, .floor).to_string() == "-10.0")
+    assert(d("0.00").round_sig(3).to_string() == "0.00")
+    assert(d("12345678901234567890123456789").round_sig(5).to_scientific() == "1.2346e+28")
+    assert(d("99999999999999999999999999999").round_sig(5).to_scientific() == "1.0000e+29")
+
+    let failed = false
+    d("12.34").try_round_sig(0) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // round_multiple & try_round_multiple
+    assert(d("1.025").round_multiple(d("0.05"), .half_even).to_string() == "1.00")
+    assert(d("1.025").round_multiple(d("0.05"), .half_up).to_string() == "1.05")
+    assert(d("1.075").round_multiple(d("0.05"), .half_even).to_string() == "1.10")
+    assert(d("1.03").round_multiple(d("0.05")).to_string() == "1.05")
+    assert(d("1.02").round_multiple(d("0.05")).to_string() == "1.00")
+    assert(d("-1.025").round_multiple(d("0.05"), .floor).to_string() == "-1.05")
+    assert(d("-1.025").round_multiple(d("0.05"), .ceiling).to_string() == "-1.00")
+    assert(d("17").round_multiple(d("5")).to_string() == "15")
+    assert(d("18").round_multiple(d("5")).to_string() == "20")
+
+    failed = false
+    d("1.00").try_round_multiple(d("0")) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+    failed = false
+    d("1.00").try_round_multiple(d("-0.05")) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // fract
+    assert(d("12.345").fract().to_string() == "0.345")
+    assert(d("-12.345").fract().to_string() == "-0.345")
+    assert(d("12.00").fract().to_string() == "0.00")
+    assert(d("12").fract().to_string() == "0")
+    assert(d("1E+3").fract().to_string() == "0")
+    assert(d("1234567890123456789012345.6789").fract().to_string() == "0.6789")
+
+    // try_clamp
+    assert((d("5").try_clamp(d("0"), d("10")) ! d("-1")) == 5)
+    failed = false
+    d("5").try_clamp(d("10"), d("0")) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}
+
+test "sum, avg, avg_round, allocate, and allocate_ratios" {
+    let empty = Array[decimal.Decimal]{}
+    assert(decimal.sum(empty) == 0)
+
+    let failed = false
+    decimal.avg(empty) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+    failed = false
+    decimal.avg_round(empty, 2) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    let items = Array[decimal.Decimal]{ d("10.00"), d("20.50"), d("30.25") }
+    assert(decimal.sum(items).to_string() == "60.75")
+    assert((decimal.avg(items) ! d("0")).to_string() == "20.25")
+    assert((decimal.avg_round(items, 1, .half_even) ! d("0")).to_string() == "20.2")
+    assert((decimal.avg_round(items, 1, .half_up) ! d("0")).to_string() == "20.3")
+
+    let thirds = Array[decimal.Decimal]{ d("1"), d("1"), d("2") }
+    assert((decimal.avg_round(thirds, 4, .down) ! d("0")).to_string() == "1.3333")
+    assert((decimal.avg_round(thirds, 4, .up) ! d("0")).to_string() == "1.3334")
+
+    // Equal allocation
+    let shares = d("100.00").allocate(3, 2) ! Array[decimal.Decimal]{}
+    assert(shares.length == 3)
+    assert(shares[0].to_string() == "33.34")
+    assert(shares[1].to_string() == "33.33")
+    assert(shares[2].to_string() == "33.33")
+    assert(decimal.sum(shares) == d("100.00"))
+
+    let neg_shares = d("-100.00").allocate(3, 2) ! Array[decimal.Decimal]{}
+    assert(neg_shares[0].to_string() == "-33.34")
+    assert(neg_shares[1].to_string() == "-33.33")
+    assert(neg_shares[2].to_string() == "-33.33")
+    assert(decimal.sum(neg_shares) == d("-100.00"))
+
+    let penny = d("0.01").allocate(4, 2) ! Array[decimal.Decimal]{}
+    assert(penny[0].to_string() == "0.01" && penny[1].to_string() == "0.00" && decimal.sum(penny) == d("0.01"))
+
+    let zero_alloc = d("0.00").allocate(3, 2) ! Array[decimal.Decimal]{}
+    assert(zero_alloc.length == 3 && zero_alloc[0].to_string() == "0.00" && decimal.sum(zero_alloc) == 0)
+
+    failed = false
+    d("10.00").allocate(0, 2) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    // Proportional allocation (Hamilton largest-remainder)
+    let r1 = d("0.05").allocate_ratios(Array[decimal.Decimal]{ d("30"), d("70") }, 2) ! Array[decimal.Decimal]{}
+    assert(r1[0].to_string() == "0.02" && r1[1].to_string() == "0.03" && decimal.sum(r1) == d("0.05"))
+
+    let r2 = d("0.05").allocate_ratios(Array[decimal.Decimal]{ d("1"), d("2") }, 2) ! Array[decimal.Decimal]{}
+    assert(r2[0].to_string() == "0.02" && r2[1].to_string() == "0.03" && decimal.sum(r2) == d("0.05"))
+
+    let r3 = d("-100.00").allocate_ratios(Array[decimal.Decimal]{ d("1"), d("1"), d("1") }, 2) ! Array[decimal.Decimal]{}
+    assert(r3[0].to_string() == "-33.34" && r3[1].to_string() == "-33.33" && r3[2].to_string() == "-33.33")
+    assert(decimal.sum(r3) == d("-100.00"))
+
+    let r4 = d("100.00").allocate_ratios(Array[decimal.Decimal]{ d("0"), d("2.5"), d("7.5") }, 2) ! Array[decimal.Decimal]{}
+    assert(r4[0].to_string() == "0.00" && r4[1].to_string() == "25.00" && r4[2].to_string() == "75.00")
+
+    // Big amount allocation
+    let big_amt = d("10000000000000000000000000.01")
+    let rbig = big_amt.allocate_ratios(Array[decimal.Decimal]{ d("1"), d("2"), d("3") }, 2) ! Array[decimal.Decimal]{}
+    assert(decimal.sum(rbig) == big_amt)
+
+    // Error cases for allocate_ratios
+    failed = false
+    d("10.00").allocate_ratios(empty, 2) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+    failed = false
+    d("10.00").allocate_ratios(Array[decimal.Decimal]{ d("1"), d("-1") }, 2) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+    failed = false
+    d("10.00").allocate_ratios(Array[decimal.Decimal]{ d("0"), d("0") }, 2) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}

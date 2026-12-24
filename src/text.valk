@@ -4,13 +4,34 @@ use valk.io
 /// does not.
 + value MAX_EXPONENT (1_000_000)
 
-/// Limits for bounded parsing via `parse_with_options`, `parse_bytes_with_options`, and
+/// Limits and options for `parse_with_options`, `parse_bytes_with_options`, and
 /// `parse_prefix_with_options`.
 + struct ParseOptions {
     /// Maximum absolute exponent allowed in scientific notation (default `MAX_EXPONENT`).
     + max_exponent: uint (MAX_EXPONENT)
     /// Maximum total mantissa digits allowed, or `0` for unlimited (default `0`).
     + max_digits: uint (0)
+    /// Optional digit grouping separator byte (such as `'_'` or `','`), or `0` to disallow
+    /// grouping separators (default `0`).
+    + group_sep: u8 (0)
+    /// Skip leading (and for full-string parses, trailing) ASCII whitespace (default `false`).
+    + trim_whitespace: bool (false)
+}
+
+/// Options for human-readable formatted output via `format`, `format_in`, and `format_into`.
++ struct FormatOptions {
+    /// Number of decimal places, or `null` to keep the value's current scale (default `null`).
+    + decimals: ?uint (null)
+    /// Rounding mode used when `decimals` is set (default `half_even`).
+    + rounding: Rounding (Rounding.half_even)
+    /// Thousands grouping separator byte, or `0` for no grouping (default `','`).
+    + thousands_sep: u8 (',')
+    /// Decimal point separator byte (default `'.'`).
+    + decimal_sep: u8 ('.')
+    /// Digits per integer group when `thousands_sep != 0`; `0` disables grouping (default `3`).
+    + group_size: uint (3)
+    /// Prefix strictly positive values with `'+'` (default `false`).
+    + show_plus: bool (false)
 }
 
 /// Returns `value` divided by 10 to the power `scale`: `from_int(1999, 2)` is `19.99`.
@@ -37,15 +58,16 @@ use valk.io
 
 /// Reads a decimal from text: `"12.50"`, `"-0.001"`, `"+7"`, `".5"`, `"1.5e-3"`, `"2E6"`.
 ///
-/// The value keeps the digits as written, so `"12.50"` has scale 2. No spaces, no thousands
-/// separators. Throws `syntax` for anything else, and `range` for an exponent beyond
-/// `MAX_EXPONENT` or a scale outside `i32`.
-+ fn parse(text: String) Decimal !Error {
-    return parse_bytes(text) !>
+/// Accepts `String`, `ByteBuffer`, or `&[u8]` without copying. The value keeps the digits as
+/// written, so `"12.50"` has scale 2. No spaces or thousands separators by default (use
+/// `parse_with_options` to enable them). Throws `syntax` for anything else, and `range` for an
+/// exponent beyond `MAX_EXPONENT` or a scale outside `i32`.
++ fn parse(text: local &[u8]) Decimal !Error {
+    return parse_bytes_with_options(text, ParseOptions {}) !>
 }
 
-/// Reads a decimal from text with custom `ParseOptions` limits.
-+ fn parse_with_options(text: String, options: ParseOptions) Decimal !Error {
+/// Reads a decimal from text with custom `ParseOptions` limits and formatting rules.
++ fn parse_with_options(text: local &[u8], options: ParseOptions) Decimal !Error {
     return parse_bytes_with_options(text, options) !>
 }
 
@@ -57,7 +79,11 @@ use valk.io
 /// Zero-copy version of `parse_with_options` taking a byte slice.
 + fn parse_bytes_with_options(text: local &[u8], options: ParseOptions) Decimal !Error {
     let value, consumed = parse_prefix_with_options(text, options) !>
-    if consumed != text.length : throw .syntax("Not a decimal number")
+    let end = consumed
+    if options.trim_whitespace {
+        while end < text.length && is_ascii_space(text[end]) : end++
+    }
+    if end != text.length : throw .syntax("Not a decimal number")
     return value
 }
 
@@ -70,14 +96,17 @@ use valk.io
     return parse_prefix_with_options(text, ParseOptions {}) !>
 }
 
-/// Bounded version of `parse_prefix` enforcing `options.max_exponent` and `options.max_digits`.
+/// Bounded version of `parse_prefix` enforcing `options`.
 + fn parse_prefix_with_options(text: local &[u8], options: ParseOptions) (Decimal, uint) !Error {
     let length = text.length
     let i: uint = 0
+    if options.trim_whitespace {
+        while i < length && is_ascii_space(text[i]) : i++
+    }
     let neg = false
-    if length > 0 && (text[0] == '-' || text[0] == '+') {
-        neg = text[0] == '-'
-        i = 1
+    if i < length && (text[i] == '-' || text[i] == '+') {
+        neg = text[i] == '-'
+        i++
     }
     let c: u64 = 0
     let digits: uint = 0
@@ -86,20 +115,44 @@ use valk.io
     let point = false
     let start = i
     let max_digits = options.max_digits
-    while i < length {
-        let ch = text[i]
-        if ch >= '0' && ch <= '9' {
-            digits++
-            if max_digits > 0 && digits > max_digits : throw .range("Too many digits")
-            if significant > 0 || ch != '0' : significant++
-            if significant <= 19 : c = c * 10 + (ch - '0')
-            if point : frac++
-        } else if ch == '.' && !point {
-            point = true
-        } else {
-            break
+    let group_sep = options.group_sep
+    if group_sep == 0 {
+        while i < length {
+            let ch = text[i]
+            if ch >= '0' && ch <= '9' {
+                digits++
+                if max_digits > 0 && digits > max_digits : throw .range("Too many digits")
+                if significant > 0 || ch != '0' : significant++
+                if significant <= 19 : c = c * 10 + (ch - '0')
+                if point : frac++
+            } else if ch == '.' && !point {
+                point = true
+            } else {
+                break
+            }
+            i++
         }
-        i++
+    } else {
+        let prev_digit = false
+        while i < length {
+            let ch = text[i]
+            if ch >= '0' && ch <= '9' {
+                digits++
+                if max_digits > 0 && digits > max_digits : throw .range("Too many digits")
+                if significant > 0 || ch != '0' : significant++
+                if significant <= 19 : c = c * 10 + (ch - '0')
+                if point : frac++
+                prev_digit = true
+            } else if ch == '.' && !point {
+                point = true
+                prev_digit = false
+            } else if ch == group_sep && prev_digit && i + 1 < length && text[i + 1] >= '0' && text[i + 1] <= '9' {
+                prev_digit = false
+            } else {
+                break
+            }
+            i++
+        }
     }
     let end = i
     if digits == 0 : throw .syntax("Not a decimal number")
@@ -161,7 +214,7 @@ use valk.io
     while j > start {
         j--
         let ch = text[j]
-        if ch == '.' : continue
+        if ch == '.' || (group_sep != 0 && ch == group_sep) : continue
         limb += (ch - '0').to(u32) * mul
         mul *= 10
         if mul == BASE {
@@ -297,8 +350,124 @@ extend Decimal {
         }
     }
 
+    /// Returns the exact byte length that `to_engineering()` writes, in O(1).
+    + fn engineering_length() uint {
+        let eng_exp, int_digits, frac_zeros = eng_layout(this[0])
+        let abs_exp: u64 = eng_exp < 0 ? (0 - eng_exp).to(u64) : eng_exp.to(u64)
+        let exp_part = 2 + digits_u64(abs_exp)
+        if this.is_zero() {
+            return 1 + (frac_zeros > 0 ? 1 + frac_zeros : 0) + exp_part
+        }
+        let n = digits_of(this[0])
+        let mantissa = n > int_digits ? n + 1 : int_digits
+        return (this.negative ? 1 : 0) + mantissa + exp_part
+    }
+
+    /// Returns the value in engineering notation (exponent always a multiple of 3):
+    /// `12345.6` gives `"12.3456e+3"`, `0.00015` gives `"150e-6"`, `0` gives `"0e+0"`.
+    + fn to_engineering() String {
+        let need = this.engineering_length()
+        let out = ByteBuffer.new(need)
+        this.write_engineering_buffer(out)
+        return out.into_string()
+    }
+
+    /// Zero-allocation version of `to_engineering` writing into `out`, returning bytes written.
+    ///
+    /// Throws `range` if `out.length < this.engineering_length()`.
+    + fn to_engineering_in(out: local mut &[u8]) uint !Error {
+        let need = this.engineering_length()
+        if out.length < need : throw .range("Output buffer is too small")
+        return write_engineering_slice(this[0], out)
+    }
+
+    /// Writes `to_engineering()` to `out` and returns the bytes written.
+    + fn to_engineering_into(out: io.Writer) uint !io.IoError {
+        match out {
+            ByteBuffer as buf => {
+                let before = buf.length
+                this.write_engineering_buffer(buf)
+                return buf.length - before
+            }
+            default => {
+                if this.engineering_length() <= 64 {
+                    let buf: [u8 x 64] = { 0... }
+                    let len = write_engineering_slice(this[0], buf)
+                    return out.write(&buf[0 .. len]) !>
+                }
+                return out.write(this.to_engineering()) !>
+            }
+        }
+    }
+
+    /// Formats the value with grouping separators, custom decimal separator, optional fixed
+    /// decimal places, and optional `'+'` sign according to `options`.
+    ///
+    /// Defaults to comma thousands grouping (`1234567.89` -> `"1,234,567.89"`).
+    + fn format(options: FormatOptions (FormatOptions {})) String {
+        let d = this[0]
+        let dec = options.decimals
+        if isset(dec) {
+            if dec > i32.$max.to(uint) : panic("Decimal scale out of range")
+            d = this.round(dec.to(i32), options.rounding)
+        }
+        let need = format_length(d, options)
+        let out = ByteBuffer.new(need)
+        write_formatted_buffer(out, d, options)
+        return out.into_string()
+    }
+
+    /// Zero-allocation version of `format` writing directly into `out`, returning bytes written.
+    ///
+    /// Throws `range` if `options.decimals > i32.$max` or `out` is too small.
+    + fn format_in(out: local mut &[u8], options: FormatOptions (FormatOptions {})) uint !Error {
+        let d = this[0]
+        let dec = options.decimals
+        if isset(dec) {
+            if dec > i32.$max.to(uint) : throw .range("Decimal scale out of range")
+            d = this.round(dec.to(i32), options.rounding)
+        }
+        let need = format_length(d, options)
+        if out.length < need : throw .range("Output buffer is too small")
+        return write_formatted_slice(d, out, options)
+    }
+
+    /// Writes `format(options)` to `out` and returns the bytes written.
+    + fn format_into(out: io.Writer, options: FormatOptions (FormatOptions {})) uint !io.IoError {
+        let d = this[0]
+        let dec = options.decimals
+        if isset(dec) {
+            if dec > i32.$max.to(uint) : panic("Decimal scale out of range")
+            d = this.round(dec.to(i32), options.rounding)
+        }
+        match out {
+            ByteBuffer as buf => {
+                let before = buf.length
+                write_formatted_buffer(buf, d, options)
+                return buf.length - before
+            }
+            default => {
+                let need = format_length(d, options)
+                if need <= 64 {
+                    let buf: [u8 x 64] = { 0... }
+                    let len = write_formatted_slice(d, buf, options)
+                    return out.write(&buf[0 .. len]) !>
+                }
+                let tmp = ByteBuffer.new(need)
+                write_formatted_buffer(tmp, d, options)
+                return out.write(tmp.into_string()) !>
+            }
+        }
+    }
+
     fn write_buffer(out: ByteBuffer) {
         let big = this.big
+        if !isset(big) && this.formatted_length() <= 64 {
+            let buf: [u8 x 64] = { 0... }
+            let len = write_plain_slice(this[0], buf)
+            out.write(&buf[0 .. len])
+            return
+        }
         if isset(big) {
             write_big_plain_buffer(out, big, this.scale, this.negative)
             return
@@ -306,6 +475,72 @@ extend Decimal {
         let buf: [u8 x 20] = { 0... }
         let n = write_digits(buf, this.small)
         write_number(out, &buf[20 - n .. n], this.scale, this.negative)
+    }
+
+    fn write_engineering_buffer(out: ByteBuffer) {
+        if this.engineering_length() <= 64 {
+            let buf: [u8 x 64] = { 0... }
+            let len = write_engineering_slice(this[0], buf)
+            out.write(&buf[0 .. len])
+            return
+        }
+        let eng_exp, int_digits, frac_zeros = eng_layout(this[0])
+        if this.negative : out.write_byte('-')
+        if this.is_zero() {
+            out.write_byte('0')
+            if frac_zeros > 0 {
+                out.write_byte('.')
+                each 0 .. frac_zeros : out.write_byte('0')
+            }
+        } else {
+            let n = digits_of(this[0])
+            let big = this.big
+            if isset(big) {
+                let lbuf: [u8 x 9] = { 0... }
+                let emitted: uint = 0
+                let i = big.length
+                while i > 0 {
+                    i--
+                    let llen: uint = 0
+                    if i == big.length - 1 {
+                        llen = write_limb_top(lbuf, big[i])
+                    } else {
+                        write_limb_padded(lbuf, big[i])
+                        llen = 9
+                    }
+                    if emitted < int_digits && emitted + llen > int_digits {
+                        let before = int_digits - emitted
+                        out.write(&lbuf[0 .. before])
+                        out.write_byte('.')
+                        out.write(&lbuf[before .. llen - before])
+                    } else {
+                        out.write(&lbuf[0 .. llen])
+                        if emitted + llen == int_digits && n > int_digits : out.write_byte('.')
+                    }
+                    emitted += llen
+                }
+            } else {
+                let dbuf: [u8 x 20] = { 0... }
+                let dlen = write_digits(dbuf, this.small)
+                let start = 20 - dlen
+                if dlen <= int_digits {
+                    out.write(&dbuf[start .. dlen])
+                    each 0 .. int_digits - dlen : out.write_byte('0')
+                } else {
+                    out.write(&dbuf[start .. int_digits])
+                    out.write_byte('.')
+                    out.write(&dbuf[start + int_digits .. dlen - int_digits])
+                }
+            }
+        }
+        out.write_byte('e')
+        if eng_exp < 0 {
+            out.write_byte('-')
+            out.write_uint_ascii((0 - eng_exp).to(u64))
+        } else {
+            out.write_byte('+')
+            out.write_uint_ascii(eng_exp.to(u64))
+        }
     }
 
     fn write_scientific_buffer(out: ByteBuffer) {
@@ -778,33 +1013,384 @@ fn write_scientific_slice(d: Decimal, out: local mut &[u8]) uint {
     return pos
 }
 
+@shared TWO_DIGITS: [u8 x 200] (.{
+    '0','0','0','1','0','2','0','3','0','4','0','5','0','6','0','7','0','8','0','9',
+    '1','0','1','1','1','2','1','3','1','4','1','5','1','6','1','7','1','8','1','9',
+    '2','0','2','1','2','2','2','3','2','4','2','5','2','6','2','7','2','8','2','9',
+    '3','0','3','1','3','2','3','3','3','4','3','5','3','6','3','7','3','8','3','9',
+    '4','0','4','1','4','2','4','3','4','4','4','5','4','6','4','7','4','8','4','9',
+    '5','0','5','1','5','2','5','3','5','4','5','5','5','6','5','7','5','8','5','9',
+    '6','0','6','1','6','2','6','3','6','4','6','5','6','6','6','7','6','8','6','9',
+    '7','0','7','1','7','2','7','3','7','4','7','5','7','6','7','7','7','8','7','9',
+    '8','0','8','1','8','2','8','3','8','4','8','5','8','6','8','7','8','8','8','9',
+    '9','0','9','1','9','2','9','3','9','4','9','5','9','6','9','7','9','8','9','9'
+})
+
+@shared pow10_f64_table: [f64 x 23] (.{
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+})
+
+fn is_ascii_space(ch: u8) bool $inline {
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+}
+
+// Returns (eng_exp, int_digits, frac_zeros_for_zero) for engineering notation.
+fn eng_layout(d: Decimal) (i64, uint, uint) {
+    if d.is_zero() {
+        let neg_s = 0 - d.scale.to(i64)
+        let rem = ((neg_s % 3) + 3) % 3
+        let eng_exp = rem == 0 ? neg_s : neg_s + (3 - rem)
+        return (eng_exp, 1, (eng_exp - neg_s).to(uint))
+    }
+    let n = digits_of(d)
+    let adj_exp = (n - 1).to(i64) - d.scale.to(i64)
+    let rem = ((adj_exp % 3) + 3) % 3
+    return (adj_exp - rem, (rem + 1).to(uint), 0)
+}
+
+fn write_engineering_slice(d: Decimal, out: local mut &[u8]) uint {
+    let eng_exp, int_digits, frac_zeros = eng_layout(d)
+    let pos: uint = 0
+    if d.negative : out[pos++] = '-'
+    if d.is_zero() {
+        out[pos++] = '0'
+        if frac_zeros > 0 {
+            out[pos++] = '.'
+            let z: uint = 0
+            while z < frac_zeros {
+                out[pos++] = '0'
+                z++
+            }
+        }
+    } else {
+        let big = d.big
+        if !isset(big) {
+            let dbuf: [u8 x 20] = { 0... }
+            let dlen = write_digits(dbuf, d.small)
+            let start = 20 - dlen
+            if dlen <= int_digits {
+                let k: uint = 0
+                while k < dlen {
+                    out[pos++] = dbuf[start + k]
+                    k++
+                }
+                while k < int_digits {
+                    out[pos++] = '0'
+                    k++
+                }
+            } else {
+                let k: uint = 0
+                while k < int_digits {
+                    out[pos++] = dbuf[start + k]
+                    k++
+                }
+                out[pos++] = '.'
+                while k < dlen {
+                    out[pos++] = dbuf[start + k]
+                    k++
+                }
+            }
+        } else {
+            let lbuf: [u8 x 9] = { 0... }
+            let emitted: uint = 0
+            let i = big.length
+            while i > 0 {
+                i--
+                let llen: uint = 0
+                if i == big.length - 1 {
+                    llen = write_limb_top(lbuf, big[i])
+                } else {
+                    write_limb_padded(lbuf, big[i])
+                    llen = 9
+                }
+                let j: uint = 0
+                while j < llen {
+                    if emitted == int_digits : out[pos++] = '.'
+                    out[pos++] = lbuf[j]
+                    emitted++
+                    j++
+                }
+            }
+        }
+    }
+    out[pos++] = 'e'
+    let abs_exp: u64 = 0
+    if eng_exp < 0 {
+        out[pos++] = '-'
+        abs_exp = (0 - eng_exp).to(u64)
+    } else {
+        out[pos++] = '+'
+        abs_exp = eng_exp.to(u64)
+    }
+    let ebuf: [u8 x 20] = { 0... }
+    let elen = write_digits(ebuf, abs_exp)
+    let k = 20 - elen
+    while k < 20 {
+        out[pos++] = ebuf[k]
+        k++
+    }
+    return pos
+}
+
+fn format_length(d: Decimal, options: FormatOptions) uint {
+    let sign_len: uint = (d.negative || (options.show_plus && !d.is_zero())) ? 1 : 0
+    let n = digits_of(d)
+    let int_digits: uint = 1
+    let frac_digits: uint = 0
+    if d.scale <= 0 {
+        int_digits = d.is_zero() ? 1 : n + (0 - d.scale.to(i64)).to(uint)
+    } else {
+        let s = d.scale.to(uint)
+        frac_digits = s
+        int_digits = n > s ? n - s : 1
+    }
+    let seps: uint = 0
+    if options.thousands_sep != 0 && options.group_size > 0 && int_digits > options.group_size {
+        seps = (int_digits - 1) / options.group_size
+    }
+    return sign_len + int_digits + seps + (frac_digits > 0 ? 1 + frac_digits : 0)
+}
+
+fn write_formatted_slice(d: Decimal, out: local mut &[u8], options: FormatOptions) uint {
+    let pos: uint = 0
+    if d.negative {
+        out[pos++] = '-'
+    } else if options.show_plus && !d.is_zero() {
+        out[pos++] = '+'
+    }
+    let sep = options.thousands_sep
+    let gsize = options.group_size
+    let do_group = sep != 0 && gsize > 0
+    let dec_sep = options.decimal_sep
+    let n = digits_of(d)
+    let int_digits: uint = 1
+    if d.scale <= 0 {
+        int_digits = d.is_zero() ? 1 : n + (0 - d.scale.to(i64)).to(uint)
+    } else {
+        let s = d.scale.to(uint)
+        int_digits = n > s ? n - s : 1
+    }
+    let big = d.big
+    if d.scale > 0 && n <= d.scale.to(uint) {
+        out[pos++] = '0'
+        out[pos++] = dec_sep
+        let zeros = d.scale.to(uint) - n
+        let z: uint = 0
+        while z < zeros {
+            out[pos++] = '0'
+            z++
+        }
+        if !isset(big) {
+            let dbuf: [u8 x 20] = { 0... }
+            let dlen = write_digits(dbuf, d.small)
+            let start = 20 - dlen
+            let k: uint = 0
+            while k < dlen {
+                out[pos++] = dbuf[start + k]
+                k++
+            }
+        } else {
+            let lbuf: [u8 x 9] = { 0... }
+            let i = big.length
+            while i > 0 {
+                i--
+                let llen: uint = i == big.length - 1 ? write_limb_top(lbuf, big[i]) : 9
+                if i != big.length - 1 : write_limb_padded(lbuf, big[i])
+                let j: uint = 0
+                while j < llen {
+                    out[pos++] = lbuf[j]
+                    j++
+                }
+            }
+        }
+        return pos
+    }
+    let emitted: uint = 0
+    if !isset(big) {
+        let dbuf: [u8 x 20] = { 0... }
+        let dlen = write_digits(dbuf, d.small)
+        let start = 20 - dlen
+        let k: uint = 0
+        while k < dlen {
+            if emitted == int_digits {
+                out[pos++] = dec_sep
+            } else if do_group && emitted > 0 && emitted < int_digits && (int_digits - emitted) % gsize == 0 {
+                out[pos++] = sep
+            }
+            out[pos++] = dbuf[start + k]
+            emitted++
+            k++
+        }
+    } else {
+        let lbuf: [u8 x 9] = { 0... }
+        let i = big.length
+        while i > 0 {
+            i--
+            let llen: uint = i == big.length - 1 ? write_limb_top(lbuf, big[i]) : 9
+            if i != big.length - 1 : write_limb_padded(lbuf, big[i])
+            let j: uint = 0
+            while j < llen {
+                if emitted == int_digits {
+                    out[pos++] = dec_sep
+                } else if do_group && emitted > 0 && emitted < int_digits && (int_digits - emitted) % gsize == 0 {
+                    out[pos++] = sep
+                }
+                out[pos++] = lbuf[j]
+                emitted++
+                j++
+            }
+        }
+    }
+    while emitted < int_digits {
+        if do_group && emitted > 0 && (int_digits - emitted) % gsize == 0 : out[pos++] = sep
+        out[pos++] = '0'
+        emitted++
+    }
+    return pos
+}
+
+fn write_formatted_buffer(out: ByteBuffer, d: Decimal, options: FormatOptions) {
+    let need = format_length(d, options)
+    if need <= 64 {
+        let buf: [u8 x 64] = { 0... }
+        let len = write_formatted_slice(d, buf, options)
+        out.write(&buf[0 .. len])
+        return
+    }
+    if d.negative {
+        out.write_byte('-')
+    } else if options.show_plus && !d.is_zero() {
+        out.write_byte('+')
+    }
+    let sep = options.thousands_sep
+    let gsize = options.group_size
+    let do_group = sep != 0 && gsize > 0
+    let dec_sep = options.decimal_sep
+    let n = digits_of(d)
+    let int_digits: uint = 1
+    if d.scale <= 0 {
+        int_digits = d.is_zero() ? 1 : n + (0 - d.scale.to(i64)).to(uint)
+    } else {
+        let s = d.scale.to(uint)
+        int_digits = n > s ? n - s : 1
+    }
+    let big = d.big
+    if d.scale > 0 && n <= d.scale.to(uint) {
+        out.write_byte('0')
+        out.write_byte(dec_sep)
+        each 0 .. d.scale.to(uint) - n : out.write_byte('0')
+        if !isset(big) {
+            let dbuf: [u8 x 20] = { 0... }
+            let dlen = write_digits(dbuf, d.small)
+            out.write(&dbuf[20 - dlen .. dlen])
+        } else {
+            let lbuf: [u8 x 9] = { 0... }
+            let i = big.length
+            while i > 0 {
+                i--
+                if i == big.length - 1 {
+                    let llen = write_limb_top(lbuf, big[i])
+                    out.write(&lbuf[0 .. llen])
+                } else {
+                    write_limb_padded(lbuf, big[i])
+                    out.write(&lbuf[0 .. 9])
+                }
+            }
+        }
+        return
+    }
+    let emitted: uint = 0
+    if !isset(big) {
+        let dbuf: [u8 x 20] = { 0... }
+        let dlen = write_digits(dbuf, d.small)
+        let start = 20 - dlen
+        let k: uint = 0
+        while k < dlen {
+            if emitted == int_digits {
+                out.write_byte(dec_sep)
+            } else if do_group && emitted > 0 && emitted < int_digits && (int_digits - emitted) % gsize == 0 {
+                out.write_byte(sep)
+            }
+            out.write_byte(dbuf[start + k])
+            emitted++
+            k++
+        }
+    } else {
+        let lbuf: [u8 x 9] = { 0... }
+        let i = big.length
+        while i > 0 {
+            i--
+            let llen: uint = i == big.length - 1 ? write_limb_top(lbuf, big[i]) : 9
+            if i != big.length - 1 : write_limb_padded(lbuf, big[i])
+            let j: uint = 0
+            while j < llen {
+                if emitted == int_digits {
+                    out.write_byte(dec_sep)
+                } else if do_group && emitted > 0 && emitted < int_digits && (int_digits - emitted) % gsize == 0 {
+                    out.write_byte(sep)
+                }
+                out.write_byte(lbuf[j])
+                emitted++
+                j++
+            }
+        }
+    }
+    while emitted < int_digits {
+        if do_group && emitted > 0 && (int_digits - emitted) % gsize == 0 : out.write_byte(sep)
+        out.write_byte('0')
+        emitted++
+    }
+}
+
 // Writes the digits of value at the end of buf (length 20) and returns how many
 fn write_digits(buf: local mut &[u8], value: u64) uint {
-    let n: uint = 0
+    let pos: uint = 20
     let rest = value
-    while true {
-        n++
-        buf[20 - n] = '0' + (rest % 10).to(u8)
-        rest = rest / 10
-        if rest == 0 : break
+    while rest >= 100 {
+        let pair = ((rest % 100) * 2).to(uint)
+        rest = rest / 100
+        pos -= 2
+        buf[pos] = TWO_DIGITS[pair]
+        buf[pos + 1] = TWO_DIGITS[pair + 1]
     }
-    return n
+    if rest >= 10 {
+        let pair = (rest * 2).to(uint)
+        pos -= 2
+        buf[pos] = TWO_DIGITS[pair]
+        buf[pos + 1] = TWO_DIGITS[pair + 1]
+    } else {
+        pos--
+        buf[pos] = '0' + rest.to(u8)
+    }
+    return 20 - pos
 }
 
 // Writes the significant digits of a top limb (1..9 digits) at the start of buf (length >= 9)
 fn write_limb_top(buf: local mut &[u8], value: u32) uint {
     let tmp: [u8 x 9] = { 0... }
-    let n: uint = 0
+    let pos: uint = 9
     let rest = value
-    while true {
-        n++
-        tmp[9 - n] = '0' + (rest % 10).to(u8)
-        rest = rest / 10
-        if rest == 0 : break
+    while rest >= 100 {
+        let pair = ((rest % 100) * 2).to(uint)
+        rest = rest / 100
+        pos -= 2
+        tmp[pos] = TWO_DIGITS[pair]
+        tmp[pos + 1] = TWO_DIGITS[pair + 1]
     }
+    if rest >= 10 {
+        let pair = (rest * 2).to(uint)
+        pos -= 2
+        tmp[pos] = TWO_DIGITS[pair]
+        tmp[pos + 1] = TWO_DIGITS[pair + 1]
+    } else {
+        pos--
+        tmp[pos] = '0' + rest.to(u8)
+    }
+    let n = 9 - pos
     let i: uint = 0
     while i < n {
-        buf[i] = tmp[9 - n + i]
+        buf[i] = tmp[pos + i]
         i++
     }
     return n
@@ -813,16 +1399,17 @@ fn write_limb_top(buf: local mut &[u8], value: u32) uint {
 // Writes exactly 9 zero-padded digits of a non-top limb into buf[0..9]
 fn write_limb_padded(buf: local mut &[u8], value: u32) {
     let rest = value
-    let i: uint = 9
-    while i > 0 {
-        i--
-        buf[i] = '0' + (rest % 10).to(u8)
-        rest = rest / 10
+    let pos: uint = 9
+    while pos > 1 {
+        let pair = ((rest % 100) * 2).to(uint)
+        rest = rest / 100
+        pos -= 2
+        buf[pos] = TWO_DIGITS[pair]
+        buf[pos + 1] = TWO_DIGITS[pair + 1]
     }
+    buf[0] = '0' + rest.to(u8)
 }
 
-fn pow10_f64(k: uint) f64 {
-    let f = 1.0
-    each 0 .. k : f = f * 10.0
-    return f
+fn pow10_f64(k: uint) f64 $inline {
+    return pow10_f64_table[k]
 }

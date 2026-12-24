@@ -43,7 +43,7 @@ fn main() {
     report("div_round (2 decimals)", start, n)
 
     start = time.mono_ns()
-    each 0 .. n as i : check = decimal.parse(texts[i % 1000]) !? check
+    each 0 .. n as i : check = decimal.parse(texts[i % 1000]) ! check
     report("parse", start, n)
 
     start = time.mono_ns()

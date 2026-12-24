@@ -3,7 +3,7 @@
 Decimal numbers of any size for [Valk](https://valk-lang.dev): exact sums of money, database
 `NUMERIC` values, and division with the rounding you choose. Purely written in Valk.
 
-Requires Valk 0.9.1 or newer.
+Requires Valk 0.12.0 or newer.
 
 ## Install
 
@@ -28,15 +28,19 @@ A `Decimal` is a whole number and a scale, the number of digits after the point:
 with scale 2. It is a struct, so it is copied by value, and one of up to 19 digits needs no
 allocation. Longer ones keep their digits in an array and have no size limit.
 
-- `decimal.parse(text)` reads `12.50`, `-0.001`, `+7`, `.5` and exponents such as `1.5e-3`, and
-  keeps the digits as written: `12.50` has scale 2.
+- `decimal.parse(text)` reads `12.50`, `-0.001`, `+7`, `.5` and exponents such as `1.5e-3` from
+  a `String`, `ByteBuffer`, or `&[u8]` without copying, and keeps the digits as written: `12.50`
+  has scale 2. Use `parse_with_options` for bounded limits, digit grouping (`group_sep`), or
+  whitespace trimming (`trim_whitespace`).
 - `decimal.from_int(1999, 2)` is `19.99`, `decimal.from_uint(n)` takes a `u64`, and
   `decimal.from_float(0.1)` gives the shortest decimal that reads back as the float, `0.1`.
 - `to_string()` writes every decimal and never an exponent (`1E+3` is written `1000`); a
   `Decimal` converts to `String` wherever one is expected. `to_fixed(2)` writes exactly two
-  decimals, `to_scientific()` writes normalized scientific notation (`1.2345e+3`) without
-  expanding extreme exponents, `to_int()` and `to_uint()` cut the decimals off, and `to_float()`
-  gives the nearest IEEE 754 `f64` (including `+/-Infinity` on overflow).
+  decimals, `format(options)` adds customizable thousands grouping / locale separators / `+` signs
+  (`"1,234,567.89"`), `to_scientific()` writes normalized scientific notation (`1.2345e+3`),
+  `to_engineering()` writes engineering notation with exponents divisible by 3 (`12.3456e+3`),
+  `to_int()` and `to_uint()` cut the decimals off, and `to_float()` gives the nearest IEEE 754
+  `f64` (including `+/-Infinity` on overflow).
 
 ## Arithmetic
 
@@ -59,15 +63,26 @@ let on_tick = price.rem(decimal.from_int(5, 2)).is_zero()           // tick-size
 
 Dividing by zero or overflowing `i32` scale panics in the operator and convenience methods; for
 untrusted inputs, use the checked non-panicking variants (`try_mul`, `try_div`, `try_div_round`,
-`try_div_precision`, `try_div_rem`, `try_rem`, `try_pow`, `try_shift`), which return `Error.range`
-instead.
+`try_div_precision`, `try_div_rem`, `try_rem`, `try_pow`, `try_shift`, `try_round_sig`,
+`try_round_multiple`, `try_clamp`), which return `Error.range` instead.
 
 `round(scale, mode)` gives exactly `scale` decimals, padding with zeros when there are fewer;
-`truncate(scale)` cuts off what is past `scale`; `floor()` and `ceil()` round to whole integers;
-`trim()` drops trailing zeros after the point; `shift(n)` multiplies by `10^n` in O(1); `pow(n)`
-takes an integer exponent and is exact for a positive one; `sqrt(scale, mode)` gives a square root
-with `scale` decimals. `abs()`, `neg()`, `sign()`, `is_zero()`, `is_negative()`, `is_positive()`,
-`is_integer()`, `precision()`, `min()`, `max()` and `clamp()` do what they say.
+`quantize(other, mode)` matches another value's scale; `round_sig(precision, mode)` rounds to
+significant digits; `round_multiple(step, mode)` rounds to a tick/increment (e.g. `0.05`);
+`truncate(scale)` cuts off what is past `scale`; `fract()` returns the fractional part; `floor()`
+and `ceil()` round to whole integers; `trim()` drops trailing fractional zeros while `normalize()`
+strips all trailing zeros; `shift(n)` multiplies by `10^n` in O(1).
+
+Powers, roots, and transcendentals: `pow(n)` takes an integer exponent (`pow_round(n, scale, mode)`
+avoids double-rounding on negative exponents); `pow_decimal(y, scale, mode)` supports fractional
+exponents; `sqrt(scale, mode)`, `exp(scale, mode)`, `ln(scale, mode)`, and `log10(scale, mode)`
+compute accurately rounded arbitrary-precision results for all seven rounding modes.
+
+Aggregations & financial helpers: `decimal.sum(values)`, `decimal.avg(values)`,
+`decimal.avg_round(values, scale, mode)`, `allocate(parts, scale)` (penny-exact equal split), and
+`allocate_ratios(ratios, scale)` (largest-remainder proportional split). `abs()`, `neg()`,
+`sign()`, `is_zero()`, `is_negative()`, `is_positive()`, `is_integer()`, `precision()`, `min()`,
+`max()` and `clamp()` do what they say.
 
 ## Rounding
 
@@ -95,19 +110,23 @@ Values compare by number, whatever their scales: `1.0 == 1.00`, and `<`, `>`, `<
 Alongside the ergonomic `String`-based API, `valk-decimal` provides safe, zero-copy,
 buffer-reusing, streaming, and binary APIs for hot paths, parsers, and database drivers:
 
-- **Zero-copy & bounded parsing**: `parse_bytes(slice)`, `parse_prefix(slice)` (returns
-  `(Decimal, bytes_consumed)` for CSV/SQL/protocol scanners), and `parse_with_options` /
+- **Zero-copy & bounded parsing**: `parse(slice)` / `parse_bytes(slice)`, `parse_prefix(slice)`
+  (returns `(Decimal, bytes_consumed)` for CSV/SQL/protocol scanners), and `parse_with_options` /
   `parse_bytes_with_options` / `parse_prefix_with_options` with `ParseOptions { max_exponent,
-  max_digits }` to bound untrusted inputs.
+  max_digits, group_sep, trim_whitespace }`.
 - **Buffer-reusing & streaming formatting**: `formatted_length()` / `to_string_in(buf)` /
   `to_string_into(writer)`, `to_fixed_in(buf, decimals, mode)` / `to_fixed_into(writer, decimals,
-  mode)`, and `scientific_length()` / `to_scientific_in(buf)` / `to_scientific_into(writer)`.
+  mode)`, `format(options)` / `format_in(buf, options)` / `format_into(writer, options)`,
+  `scientific_length()` / `to_scientific_in(buf)` / `to_scientific_into(writer)`, and
+  `engineering_length()` / `to_engineering_in(buf)` / `to_engineering_into(writer)`.
   Values up to 64 bytes write to any `io.Writer` via a stack buffer without heap allocation.
-- **Binary & raw-parts interop** (no ASCII round-trips for database `NUMERIC` drivers and binary
-  codecs): `to_u64_coefficient()`, `limb_count()`, `limbs_in(buf)`, `to_limbs()`, `from_limbs(limbs,
-  scale, negative)`, plus compact self-describing binary encoding via `binary_length()`,
-  `to_bytes()`, `to_bytes_in(buf)`, `to_bytes_into(writer)`, `from_bytes(data)`, and
-  `from_bytes_prefix(data)`.
+- **Binary, PostgreSQL `NUMERIC`, & raw-parts interop** (no ASCII round-trips for database drivers
+  and binary codecs): `to_u64_coefficient()`, `limb_count()`, `limbs_in(buf)`, `to_limbs()`,
+  `from_limbs(limbs, scale, negative)`; compact self-describing binary encoding via
+  `binary_length()`, `to_bytes()`, `to_bytes_in(buf)`, `to_bytes_into(writer)`,
+  `from_bytes(data)`, and `from_bytes_prefix(data)`; PostgreSQL binary `NUMERIC` wire format
+  (OID 1700) via `pg_numeric_length()`, `to_pg_numeric()`, `to_pg_numeric_in(buf)`, and
+  `from_pg_numeric(data)`.
 
 ```rust
 let buf: [u8 x 64] = { 0... }
@@ -167,8 +186,7 @@ Values beyond 19 digits keep their digits in an array, which costs an allocation
 ## Not supported
 
 NaN, infinities and negative zero (a negative result that rounds to zero is `0`); a context with
-traps or flags; exponential, logarithmic and other functions beyond `pow` and `sqrt`; thousands
-separators and spaces in `parse`.
+traps or flags; trigonometric functions.
 
 ## Development
 

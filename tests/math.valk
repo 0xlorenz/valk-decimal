@@ -1,0 +1,177 @@
+use decimal
+
+fn md(text: String) decimal.Decimal {
+    return decimal.parse(text) ! panic("Does not parse: " + text)
+}
+
+test "exp accuracy, rounding modes, and edge cases" {
+    assert((md("0").exp(4) ! md("9")).to_string() == "1.0000")
+    assert((md("0").exp(0) ! md("9")).to_string() == "1")
+    // e to 30 decimal places
+    assert((md("1").exp(30) ! md("0")).to_string() == "2.718281828459045235360287471353")
+    assert((md("-1").exp(30) ! md("0")).to_string() == "0.367879441171442321595523770161")
+    assert((md("10").exp(10) ! md("0")).to_string() == "22026.4657948067")
+    assert((md("-10").exp(15) ! md("0")).to_string() == "0.000045399929762")
+    assert((md("100").exp(2) ! md("0")).to_string() == "26881171418161354484126255515800135873611118.77")
+    assert((md("0.5").exp(20) ! md("0")).to_string() == "1.64872127070012814685")
+
+    // Rounding modes on exp(1) = 2.718281828...
+    assert((md("1").exp(2, .down) ! md("0")).to_string() == "2.71")
+    assert((md("1").exp(2, .up) ! md("0")).to_string() == "2.72")
+    assert((md("1").exp(2, .floor) ! md("0")).to_string() == "2.71")
+    assert((md("1").exp(2, .ceiling) ! md("0")).to_string() == "2.72")
+    assert((md("1").exp(2, .half_even) ! md("0")).to_string() == "2.72")
+    assert((md("1").exp(2, .half_up) ! md("0")).to_string() == "2.72")
+    assert((md("1").exp(2, .half_down) ! md("0")).to_string() == "2.72")
+
+    // Negative scales
+    assert((md("10").exp(-2, .half_even) ! md("0")).to_string() == "22000")
+    assert((md("10").exp(-2, .up) ! md("0")).to_string() == "22100")
+    assert((md("1").exp(-5, .down) ! md("0")).to_string() == "0")
+    assert((md("1").exp(-5, .up) ! md("0")).to_string() == "100000")
+
+    // Tiny |x| fast path across rounding modes
+    assert((md("1e-50").exp(4, .down) ! md("0")).to_string() == "1.0000")
+    assert((md("1e-50").exp(4, .up) ! md("0")).to_string() == "1.0001")
+    assert((md("1e-50").exp(4, .ceiling) ! md("0")).to_string() == "1.0001")
+    assert((md("1e-50").exp(4, .floor) ! md("0")).to_string() == "1.0000")
+    assert((md("-1e-50").exp(4, .down) ! md("0")).to_string() == "0.9999")
+    assert((md("-1e-50").exp(4, .floor) ! md("0")).to_string() == "0.9999")
+    assert((md("-1e-50").exp(4, .up) ! md("0")).to_string() == "1.0000")
+    assert((md("-1e-50").exp(4, .ceiling) ! md("0")).to_string() == "1.0000")
+    assert((md("-1e-50").exp(4, .half_even) ! md("0")).to_string() == "1.0000")
+
+    // Extreme negative underflow O(1)
+    assert((md("-1000000").exp(2, .half_even) ! md("9")).to_string() == "0.00")
+    assert((md("-1000000").exp(2, .up) ! md("9")).to_string() == "0.01")
+    assert((md("-1000000").exp(2, .ceiling) ! md("9")).to_string() == "0.01")
+    assert((md("-1000000").exp(-2, .up) ! md("9")).to_string() == "100")
+
+    // Overflow throws .range
+    let failed = false
+    md("3000000").exp(2) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}
+
+test "ln and log10 accuracy, exact powers, and edge cases" {
+    assert((md("1").ln(4) ! md("9")).to_string() == "0.0000")
+    assert((md("2").ln(30) ! md("0")).to_string() == "0.693147180559945309417232121458")
+    assert((md("0.5").ln(30) ! md("0")).to_string() == "-0.693147180559945309417232121458")
+    assert((md("10").ln(30) ! md("0")).to_string() == "2.302585092994045684017991454684")
+    assert((md("0.001").ln(20) ! md("0")).to_string() == "-6.90775527898213705205")
+    assert((md("1e1000").ln(10) ! md("0")).to_string() == "2302.5850929940")
+    assert((md("1e-1000").ln(10) ! md("0")).to_string() == "-2302.5850929940")
+
+    // Values very close to 1
+    assert((md("1.00000000000000000001").ln(25) ! md("0")).to_string() == "0.0000000000000000000100000")
+    let near1_pos = md("1") + md("1e-50")
+    assert((near1_pos.ln(4, .down) ! md("9")).to_string() == "0.0000")
+    assert((near1_pos.ln(4, .up) ! md("9")).to_string() == "0.0001")
+    let near1_neg = md("1") - md("1e-50")
+    assert((near1_neg.ln(4, .down) ! md("9")).to_string() == "0.0000")
+    assert((near1_neg.ln(4, .floor) ! md("9")).to_string() == "-0.0001")
+    assert((near1_neg.ln(4, .ceiling) ! md("9")).to_string() == "0.0000")
+
+    // Negative scales on ln and log10 (including tiny x < 1 where |x - 1| ~= 1)
+    assert((md("1e1000").ln(-2, .half_even) ! md("0")).to_string() == "2300")
+    assert((md("6.896e-99").ln(-2, .ceiling) ! md("0")).to_string() == "-200")
+    assert((md("6.896e-99").ln(-2, .floor) ! md("0")).to_string() == "-300")
+    assert((md("6.896e-99").log10(-1, .ceiling) ! md("0")).to_string() == "-90")
+    assert((md("2").ln(-20, .up) ! md("0")).to_string() == "100000000000000000000")
+
+    // Round-trip: exp(ln(x)) and ln(exp(x))
+    let x = md("123.456")
+    let lx = x.ln(25) ! md("0")
+    assert((lx.exp(10) ! md("0")).to_string() == "123.4560000000")
+    let ex = md("3.5").exp(25) ! md("0")
+    assert((ex.ln(10) ! md("0")).to_string() == "3.5000000000")
+
+    // log10 exact powers of 10
+    assert((md("1").log10(2) ! md("9")).to_string() == "0.00")
+    assert((md("10").log10(2) ! md("9")).to_string() == "1.00")
+    assert((md("1000").log10(2) ! md("9")).to_string() == "3.00")
+    assert((md("0.001").log10(2) ! md("9")).to_string() == "-3.00")
+    assert((md("100.00").log10(0) ! md("9")).to_string() == "2")
+    assert((md("1e1000000").log10(0) ! md("9")).to_string() == "1000000")
+    assert((md("1e-1000000").log10(0) ! md("9")).to_string() == "-1000000")
+
+    // log10 non-powers
+    assert((md("2").log10(30) ! md("0")).to_string() == "0.301029995663981195213738894724")
+    assert((md("5").log10(20) ! md("0")).to_string() == "0.69897000433601880479")
+    assert((md("0.5").log10(20) ! md("0")).to_string() == "-0.30102999566398119521")
+    assert((md("2e100000").log10(10) ! md("0")).to_string() == "100000.3010299957")
+    assert((md("2e-100000").log10(10) ! md("0")).to_string() == "-99999.6989700043")
+
+    // Error cases: <= 0
+    each Array[String]{ "0", "-1", "-0.0001" } as bad {
+        let failed = false
+        md(bad).ln(4) ! {
+            assert(E is .range)
+            failed = true
+        }
+        assert(failed)
+        failed = false
+        md(bad).log10(4) ! {
+            assert(E is .range)
+            failed = true
+        }
+        assert(failed)
+    }
+}
+
+test "pow_round and pow_decimal" {
+    // pow_round integer exponents with single exact rounding
+    assert((md("2").pow_round(10, 2) ! md("0")).to_string() == "1024.00")
+    assert((md("2").pow_round(0, 2) ! md("0")).to_string() == "1.00")
+    assert((md("3").pow_round(-1, 4, .down) ! md("0")).to_string() == "0.3333")
+    assert((md("3").pow_round(-1, 4, .up) ! md("0")).to_string() == "0.3334")
+    assert((md("-3").pow_round(-1, 4, .floor) ! md("0")).to_string() == "-0.3334")
+    assert((md("-3").pow_round(-1, 4, .ceiling) ! md("0")).to_string() == "-0.3333")
+    assert((md("-1").pow_round(int.$min, 2) ! md("0")).to_string() == "1.00")
+    assert((md("-1").pow_round(int.$min + 1, 2) ! md("0")).to_string() == "-1.00")
+    assert((md("1.05").pow_round(-10, 10) ! md("0")).to_string() == "0.6139132535")
+
+    // pow_decimal: integer, 0.5, exact fractional, general fractional, extreme base
+    assert((md("-2").pow_decimal(md("3"), 2) ! md("0")).to_string() == "-8.00")
+    assert((md("2").pow_decimal(md("0.5"), 15) ! md("0")).to_string() == "1.414213562373095")
+    assert((md("16").pow_decimal(md("0.25"), 4) ! md("0")).to_string() == "2.0000")
+    assert((md("16").pow_decimal(md("0.25"), 4, .floor) ! md("0")).to_string() == "2.0000")
+    assert((md("16").pow_decimal(md("0.25"), 4, .ceiling) ! md("0")).to_string() == "2.0000")
+    assert((md("2").pow_decimal(md("1.5"), 15) ! md("0")).to_string() == "2.828427124746190")
+    assert((md("1.05").pow_decimal(md("0.5"), 10) ! md("0")).to_string() == "1.0246950766")
+    assert((md("1e400").pow_decimal(md("0.001"), 10) ! md("0")).to_string() == "2.5118864315")
+    assert((md("0").pow_decimal(md("2.5"), 2) ! md("9")).to_string() == "0.00")
+    assert((md("1").pow_decimal(md("99.5"), 2) ! md("9")).to_string() == "1.00")
+
+    // Error cases
+    let failed = false
+    md("0").pow_round(-1, 2) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    md("-2").pow_decimal(md("0.5"), 4) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    md("0").pow_decimal(md("-0.5"), 4) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+
+    failed = false
+    md("10").pow_decimal(md("2000000.5"), 2) ! {
+        assert(E is .range)
+        failed = true
+    }
+    assert(failed)
+}
