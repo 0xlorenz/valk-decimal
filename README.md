@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-decimal
 
 ## Quick start
 
-```rust
+```v
 use decimal
 
 let price = decimal.parse("19.99") ! panic("Not a number")
@@ -50,7 +50,7 @@ let q, r = decimal.parse("10.50") !!.div_rem(decimal.from_int(3)) // q = 3, r = 
 | Formatting | `to_string()`, `to_fixed(n)`, `format(opts)`, `to_scientific()`, `to_engineering()` | `to_string_in`/`_into`, `to_fixed_in`/`_into`, `format_in`/`_into`, `to_scientific_in`/`_into`, `to_engineering_in`/`_into` |
 | Binary & DB interop | `to_string()` / `parse()` | `to_bytes`/`to_bytes_in`/`to_bytes_into`/`from_bytes`/`from_bytes_prefix`, `to_pg_numeric`/`to_pg_numeric_in`/`from_pg_numeric`, `to_limbs`/`limbs_in`/`from_limbs`/`to_u64_coefficient` |
 
-```rust
+```v
 let buf: [u8 x 64] = { 0... }
 let n = price.to_fixed_in(buf, 2) !!
 let parsed, used = decimal.parse_prefix("19.99,USD") !!
