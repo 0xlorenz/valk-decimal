@@ -2,7 +2,7 @@
 
 Exact, arbitrary-precision decimal arithmetic in pure Valk — stack-allocated fast paths for money, 7 rounding modes, PostgreSQL `NUMERIC` interop, and zero OS dependencies.
 
-**[Examples](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md) · [Benchmarks](bench/)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md) · [Benchmarks](bench/)**
 
 ## Install
 
